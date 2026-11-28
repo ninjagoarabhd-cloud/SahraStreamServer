@@ -68,7 +68,6 @@ private fun isRealChallenge(body: String): Boolean {
         (low.contains("checking your browser") && body.length < 20000)
 }
 
-// ✅ تطبيع العناوين: حذف المسافات/الشرط/الرموز (يصلح "Spider man" vs "Spider-Man")
 private fun normTitle(s: String): String =
     s.lowercase().replace(Regex("[^a-z0-9\\u0600-\\u06FF]"), "")
 
@@ -133,7 +132,6 @@ private suspend fun resolveEgyDeadBase(): String {
     throw IllegalStateException("EGYDEAD_ALL_GATEWAYS_FAILED")
 }
 
-// ✅ MyCima: نفس منطق عربسيد (redirects + أغلبية الروابط + كاش) لاكتشاف النطاق الحالي تلقائياً
 private var cachedMyCimaBase: Pair<String, Long>? = null
 private suspend fun resolveMyCimaBase(): String {
     val now = System.currentTimeMillis()
@@ -422,7 +420,6 @@ private suspend fun resolvePackerM3u8(embedUrl: String): Pair<String, String>? =
     } else null
 } catch (_: Exception) { null }
 
-// ✅ MyCima مع تطبيع المطابقة (يصلح Spider man / Spider-Man)
 private suspend fun resolveMyCima(query: String): Map<String, String>? {
     val base = resolveMyCimaBase()
     val enc = java.net.URLEncoder.encode(query.trim(), "UTF-8")
@@ -920,19 +917,28 @@ fun main() {
                 }
             }
 
-            // ✅ المسار الموحّد: عربسيد أولاً → MyCima احتياطياً
+            // ✅ المسار الموحّد النظيف: عربسيد (مطابقة صارمة) ← MyCima fallback
+            // source= اختياري: "arabseed" أو "mycima" للإجبار (للاختبار وللتوجيه المستقبلي للأنمي/التركي)
             get("/api/watch") {
                 val name = call.request.queryParameters["name"] ?: "Inception"
+                val force = call.request.queryParameters["source"]
+                val cacheKey = if (force == null) name else "$name@$force"
                 val now = System.currentTimeMillis()
-                watchCache[name]?.let { (json, ts) ->
+                watchCache[cacheKey]?.let { (json, ts) ->
                     if (now - ts < 600_000) { call.respondText(json, ContentType.Application.Json); return@get }
                 }
 
-                // 1) عربسيد (المصدر الأساسي)
-                val arabJson: String? = try {
+                // 1) عربسيد — مطابقة نصية صارمة فقط (لا سقوط لأول صندوق)
+                val arabJson: String? = if (force == "mycima") null else try {
                     val base = resolveFinalBase()
                     val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
-                    val movieUrl = findMovieLink(Jsoup.parse(searchHtml, base), name, base)
+                    val movieUrl = Jsoup.parse(searchHtml, base).select("a[href]").firstOrNull { a ->
+                        val href = a.absUrl("href"); val txt = a.text()
+                        href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
+                            !href.contains("/category/") && !href.contains("/home") &&
+                            !href.contains("/page/") && !href.contains("/tag/") &&
+                            txt.contains(name, true)
+                    }?.absUrl("href")
                     if (movieUrl == null) null else {
                         val guess = movieUrl.trimEnd('/') + "/watch"
                         var watchUrl = guess
@@ -955,19 +961,19 @@ fun main() {
                 } catch (_: Exception) { null }
 
                 if (arabJson != null) {
-                    watchCache[name] = arabJson to now
+                    watchCache[cacheKey] = arabJson to now
                     call.respondText(arabJson, ContentType.Application.Json); return@get
                 }
 
-                // 2) MyCima (fallback)
-                val myJson: String? = try {
+                // 2) MyCima — fallback تلقائي (أو إجباري)
+                val myJson: String? = if (force == "arabseed") null else try {
                     val r = resolveMyCima(name)
                     if (r == null) null else
                         "{\"success\":true,\"source\":\"mycima\",\"kind\":\"m3u8\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}"
                 } catch (_: Exception) { null }
 
                 if (myJson != null) {
-                    watchCache[name] = myJson to now
+                    watchCache[cacheKey] = myJson to now
                     call.respondText(myJson, ContentType.Application.Json); return@get
                 }
 
