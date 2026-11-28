@@ -68,6 +68,10 @@ private fun isRealChallenge(body: String): Boolean {
         (low.contains("checking your browser") && body.length < 20000)
 }
 
+// ✅ تطبيع العناوين: حذف المسافات/الشرط/الرموز (يصلح "Spider man" vs "Spider-Man")
+private fun normTitle(s: String): String =
+    s.lowercase().replace(Regex("[^a-z0-9\\u0600-\\u06FF]"), "")
+
 private var cachedFinalBase: Pair<String, Long>? = null
 private val BASE_LOCK = Any()
 
@@ -129,6 +133,7 @@ private suspend fun resolveEgyDeadBase(): String {
     throw IllegalStateException("EGYDEAD_ALL_GATEWAYS_FAILED")
 }
 
+// ✅ MyCima: نفس منطق عربسيد (redirects + أغلبية الروابط + كاش) لاكتشاف النطاق الحالي تلقائياً
 private var cachedMyCimaBase: Pair<String, Long>? = null
 private suspend fun resolveMyCimaBase(): String {
     val now = System.currentTimeMillis()
@@ -143,7 +148,19 @@ private suspend fun resolveMyCimaBase(): String {
             val body = resp.bodyAsText()
             if (body.length < 5000) continue
             if (isRealChallenge(body)) continue
-            val host = try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+            val finalUrl = resp.request.url.toString()
+            var host = try { URI(finalUrl).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+            val doc = Jsoup.parse(body, host)
+            val counts = mutableMapOf<String, Int>()
+            doc.select("a[href]").forEach { a ->
+                val href = a.absUrl("href")
+                if (href.startsWith("http")) {
+                    val h = try { URI(href).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { null }
+                    if (h != null) counts[h] = (counts[h] ?: 0) + 1
+                }
+            }
+            val top = counts.maxByOrNull { it.value }?.key
+            if (top != null && top != host && (counts[top] ?: 0) >= 5) host = top
             cachedMyCimaBase = host to now
             return host
         } catch (_: Exception) {}
@@ -385,12 +402,10 @@ private fun decodeHexStr(hex: String): String = try {
     sb.toString()
 } catch (_: Exception) { "" }
 
-// ✅ فك Base64 آمن (لروابط data-watch المشفرة)
 private fun decodeB64Safe(s: String): String? = try {
     String(Base64.getDecoder().decode(s))
 } catch (_: Exception) { null }
 
-// ✅ فك Packer مع تفضيل الرابط المطلق (hls2) بدل النسبي (hls4)
 private suspend fun resolvePackerM3u8(embedUrl: String): Pair<String, String>? = try {
     val page = fetchHtml(embedUrl, embedUrl)
     val unpacked = unpackPacker(page) ?: page
@@ -407,7 +422,7 @@ private suspend fun resolvePackerM3u8(embedUrl: String): Pair<String, String>? =
     } else null
 } catch (_: Exception) { null }
 
-// ✅ المستخرج الكامل لـ MyCima: RSS بحث → صفحة الفيلم → dataWatch → فك المشغل
+// ✅ MyCima مع تطبيع المطابقة (يصلح Spider man / Spider-Man)
 private suspend fun resolveMyCima(query: String): Map<String, String>? {
     val base = resolveMyCimaBase()
     val enc = java.net.URLEncoder.encode(query.trim(), "UTF-8")
@@ -418,13 +433,13 @@ private suspend fun resolveMyCima(query: String): Map<String, String>? {
         val l = Regex("<link>([^<]*)</link>").find(b)?.groupValues?.get(1)?.trim() ?: ""
         t to l
     }.toList()
-    val movie = items.firstOrNull { it.first.contains(query, true) } ?: return null
+    val q = normTitle(query)
+    val movie = items.firstOrNull { normTitle(it.first).contains(q) } ?: return null
 
     val movieHtml = fetchHtml(movie.second, "$base/")
     val mdoc = Jsoup.parse(movieHtml, movie.second)
 
     val cand = mutableListOf<String>()
-    // 1) data-watch: فك Base64 (mycimafsd/mycimavsd) أو رابط مباشر
     mdoc.select("[data-watch]").forEach { el ->
         val v = el.attr("data-watch").trim()
         val b64 = Regex("mycima(?:fsd|vsd|fs|vs)=([A-Za-z0-9+/=_-]+)").find(v)?.groupValues?.get(1)
@@ -432,12 +447,10 @@ private suspend fun resolveMyCima(query: String): Map<String, String>? {
         if (dec != null && dec.startsWith("http")) cand.add(dec)
         else if (v.startsWith("http")) cand.add(v)
     }
-    // 2) data-link / data-src
     mdoc.select("[data-link],[data-src]").forEach { el ->
         val v = (el.attr("data-link") + el.attr("data-src")).trim()
         if (v.startsWith("http")) cand.add(v)
     }
-    // 3) iframes خارجية
     mdoc.select("iframe[src]").forEach { f ->
         val s = f.absUrl("src")
         if (s.startsWith("http") && !s.contains(base)) cand.add(s)
@@ -863,7 +876,6 @@ fun main() {
                 }
             }
 
-            // 🎬 MyCima: استخراج كامل (RSS → dataWatch → فك المشغل)
             get("/api/mycima") {
                 val name = call.request.queryParameters["name"] ?: "Spider man"
                 try {
@@ -908,38 +920,58 @@ fun main() {
                 }
             }
 
+            // ✅ المسار الموحّد: عربسيد أولاً → MyCima احتياطياً
             get("/api/watch") {
                 val name = call.request.queryParameters["name"] ?: "Inception"
                 val now = System.currentTimeMillis()
                 watchCache[name]?.let { (json, ts) ->
                     if (now - ts < 600_000) { call.respondText(json, ContentType.Application.Json); return@get }
                 }
-                try {
+
+                // 1) عربسيد (المصدر الأساسي)
+                val arabJson: String? = try {
                     val base = resolveFinalBase()
                     val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
                     val movieUrl = findMovieLink(Jsoup.parse(searchHtml, base), name, base)
-                    if (movieUrl == null) { call.respondText("{\"success\":false,\"error\":\"NO_MOVIE_LINK\"}", ContentType.Application.Json); return@get }
-                    val guess = movieUrl.trimEnd('/') + "/watch"
-                    var watchUrl = guess
-                    var watchDoc: Document? = try {
-                        val d = Jsoup.parse(fetchHtml(guess, movieUrl), guess)
-                        if (d.selectFirst("iframe#videoIframe") != null) d else null
-                    } catch (_: Exception) { null }
-                    if (watchDoc == null) {
-                        val movieHtml = fetchHtml(movieUrl, "$base/")
-                        watchUrl = Jsoup.parse(movieHtml, movieUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
-                        watchDoc = Jsoup.parse(fetchHtml(watchUrl, movieUrl), watchUrl)
+                    if (movieUrl == null) null else {
+                        val guess = movieUrl.trimEnd('/') + "/watch"
+                        var watchUrl = guess
+                        var watchDoc: Document? = try {
+                            val d = Jsoup.parse(fetchHtml(guess, movieUrl), guess)
+                            if (d.selectFirst("iframe#videoIframe") != null) d else null
+                        } catch (_: Exception) { null }
+                        if (watchDoc == null) {
+                            val movieHtml = fetchHtml(movieUrl, "$base/")
+                            watchUrl = Jsoup.parse(movieHtml, movieUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
+                            watchDoc = Jsoup.parse(fetchHtml(watchUrl, movieUrl), watchUrl)
+                        }
+                        val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
+                        if (playUrl == null) null else {
+                            val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
+                            "{\"success\":true,\"source\":\"arabseed\",\"kind\":\"play\",\"base\":\"" + jsonEscape(base) + "\",\"playUrl\":\"" + jsonEscape(playUrl) + "\",\"referer\":\"https://govid.live/\",\"altServers\":[" +
+                                altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
+                        }
                     }
-                    val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
-                    if (playUrl == null) { call.respondText("{\"success\":false,\"error\":\"NO_IFRAME\"}", ContentType.Application.Json); return@get }
-                    val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
-                    val json = "{\"success\":true,\"base\":\"" + jsonEscape(base) + "\",\"playUrl\":\"" + jsonEscape(playUrl) + "\",\"altServers\":[" +
-                        altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
-                    watchCache[name] = json to now
-                    call.respondText(json, ContentType.Application.Json)
-                } catch (e: Exception) {
-                    call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                } catch (_: Exception) { null }
+
+                if (arabJson != null) {
+                    watchCache[name] = arabJson to now
+                    call.respondText(arabJson, ContentType.Application.Json); return@get
                 }
+
+                // 2) MyCima (fallback)
+                val myJson: String? = try {
+                    val r = resolveMyCima(name)
+                    if (r == null) null else
+                        "{\"success\":true,\"source\":\"mycima\",\"kind\":\"m3u8\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}"
+                } catch (_: Exception) { null }
+
+                if (myJson != null) {
+                    watchCache[name] = myJson to now
+                    call.respondText(myJson, ContentType.Application.Json); return@get
+                }
+
+                call.respondText("{\"success\":false,\"error\":\"ALL_SOURCES_FAILED\"}", ContentType.Application.Json)
             }
 
             get("/api/extract") {
