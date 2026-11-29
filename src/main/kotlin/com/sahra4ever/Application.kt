@@ -968,41 +968,39 @@ fun main() {
                 val name = call.request.queryParameters["name"] ?: "شراب التوت"
                 try {
                     val mainUrl = resolveQisatBase()
+                    val mainHost = mainUrl.substringAfter("://").substringBefore("/")
                     val searchHtml = fetchHtml("$mainUrl/?s=${urlEncode(name)}", mainUrl)
                     val sdoc = Jsoup.parse(searchHtml, mainUrl)
-                    val cands = posterSearchCandidates(sdoc, mainUrl)
-                    val target = pickBestMatchUrl(name, cands)
-                    var pageLen = 0
-                    var iframeSrcs = listOf<String>()
-                    var epLinks = listOf<String>()
-                    var counts = mapOf<String, Int>()
-                    var dataAttrs = listOf<String>()
-                    if (target != null) {
-                        val pageHtml = fetchHtml(target, mainUrl)
-                        pageLen = pageHtml.length
-                        val pdoc = Jsoup.parse(pageHtml, target)
-                        iframeSrcs = pdoc.select("iframe[src]").map { it.absUrl("src") }.take(10)
-                        epLinks = pdoc.select("a[href]").map { it.absUrl("href") to it.text().trim() }
-                            .filter { (h, t) -> h.contains("/episode/") || t.contains("الحلقة") || h.contains("/watch/") }
-                            .take(10).map { "${it.first} | ${it.second.take(30)}" }
-                        counts = mapOf(
-                            "serversList" to pdoc.select("ul.serversList li").size,
-                            "getEmbed" to pdoc.select("div.getEmbed").size,
-                            "postEp" to pdoc.select("article.postEp, div.postEp, a.ep-item").size,
-                            "iframe" to pdoc.select("iframe").size
-                        )
-                        dataAttrs = pdoc.select("[data-watch],[data-src],[data-link],[data-server]").take(10)
-                            .map { it.tagName() + " " + it.attributes().toString().take(120) }
+                    val target = pickBestMatchUrl(name, posterSearchCandidates(sdoc, mainUrl))
+                    if (target == null) { call.respondText("{\"error\":\"NO_TARGET\"}", ContentType.Application.Json); return@get }
+                    val sDoc = Jsoup.parse(fetchHtml(target, mainUrl), target)
+                    val epUrl = sDoc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/']")
+                        .map { absUrl(target, it.attr("href")) }.distinct().firstOrNull()
+                    if (epUrl == null) { call.respondText("{\"error\":\"NO_EPISODE_LINK\",\"target\":\"${jsonEscape(target)}\"}", ContentType.Application.Json); return@get }
+
+                    val epHtml = fetchHtml(epUrl, target)
+                    val epDoc = Jsoup.parse(epHtml, epUrl)
+                    val iframes = epDoc.select("iframe").map { it.outerHtml().take(220) }
+                    val datas = epDoc.select("[data-src],[data-watch],[data-link],[data-embed],[data-server],[data-url],[data-video]")
+                        .map { it.outerHtml().take(220) }
+                    val extLinks = epDoc.select("a[href]").map { it.absUrl("href") }
+                        .filter { it.startsWith("http") && !it.contains(mainHost) }.distinct().take(15)
+                    val hints = mutableListOf<String>()
+                    for (kw in listOf("iframe", "embed", "player", "video", "m3u8", ".mp4", "source")) {
+                        var idx = epHtml.lowercase().indexOf(kw); var c = 0
+                        while (idx >= 0 && c < 2) {
+                            hints.add(epHtml.substring(maxOf(0, idx - 60), minOf(epHtml.length, idx + 140)).replace('\n', ').replace('\r', '))
+                            idx = epHtml.lowercase().indexOf(kw, idx + 1); c++
+                        }
                     }
                     call.respondText("{" +
-                        "\"base\":\"${jsonEscape(mainUrl)}\"," +
-                        "\"candidates\":[" + cands.take(5).joinToString(",") { "\"${jsonEscape(it.first.take(40))} -> ${jsonEscape(it.second.take(80))}\"" } + "]," +
-                        "\"target\":" + (if (target != null) "\"${jsonEscape(target)}\"" else "null") + "," +
-                        "\"pageLen\":$pageLen," +
-                        "\"counts\":{" + counts.entries.joinToString(",") { "\"${it.key}\":${it.value}" } + "}," +
-                        "\"iframeSrcs\":[" + iframeSrcs.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
-                        "\"epLinks\":[" + epLinks.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
-                        "\"dataAttrs\":[" + dataAttrs.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]" +
+                        "\"target\":\"${jsonEscape(target)}\"," +
+                        "\"epUrl\":\"${jsonEscape(epUrl)}\"," +
+                        "\"epLen\":${epHtml.length}," +
+                        "\"iframes\":[" + iframes.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"datas\":[" + datas.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"extLinks\":[" + extLinks.joinToString(",") { "\"${jsonEscape(it.take(110))}\"" } + "]," +
+                        "\"hints\":[" + hints.take(10).joinToString(",") { "\"${jsonEscape(it.take(200))}\"" } + "]" +
                         "}", ContentType.Application.Json)
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
