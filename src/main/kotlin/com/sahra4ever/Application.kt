@@ -842,9 +842,32 @@ suspend fun resolveQisatTv(query: String): Map<String, String>? {
             ?: targetUrl
     } else targetUrl
 
-    val epDoc = if (episodeUrl == targetUrl) doc else Jsoup.parse(fetchHtml(episodeUrl, targetUrl), episodeUrl)
+    // ✅ التعديل الثاني: جمع HTML الخام + جمع عام للمشغلات من صفحة /embed/
+    val epHtmlRaw = if (episodeUrl == targetUrl) "" else fetchHtml(episodeUrl, targetUrl)
+    val epDoc = if (episodeUrl == targetUrl) doc else Jsoup.parse(epHtmlRaw, episodeUrl)
     
-    // ✅ التعديل الثاني: جمع عام لأي مشغل في صفحة الحلقة
+    // ✅ 3iskk: المشغل داخل صفحة /embed/ المذكورة في JSON-LD
+    val embedUrl = Regex(""""embedUrl"\s*:\s*"([^"]+)"""").find(epHtmlRaw)?.groupValues?.get(1)
+        ?: (episodeUrl.trimEnd('/') + "/embed/")
+    runCatching {
+        val embHtml = fetchHtml(embedUrl, episodeUrl)
+        val embDoc = Jsoup.parse(embHtml, embedUrl)
+        val embCand = mutableListOf<String>()
+        embDoc.select("iframe[src]").forEach { f ->
+            val s = f.absUrl("src")
+            if (s.startsWith("http")) embCand.add(s)
+        }
+        embDoc.select("[data-watch],[data-src],[data-link],[data-server],[data-embed]").forEach { el ->
+            listOf(el.attr("data-watch"), el.attr("data-src"), el.attr("data-link"), el.attr("data-server"), el.attr("data-embed"))
+                .forEach { v -> if (v.trim().startsWith("http")) embCand.add(v.trim()) }
+        }
+        Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(embHtml)?.value?.let { embCand.add(it) }
+        for (c in embCand.distinct()) {
+            resolveStaticHost(c, embedUrl, "qisat")?.let { return it }
+        }
+    }
+    
+    // ✅ التعديل الثالث: جمع عام لأي مشغل في صفحة الحلقة نفسها
     val mainHost = mainUrl.substringAfter("://").substringBefore("/")
     val embeds = mutableListOf<String>()
     epDoc.select("iframe[src]").forEach { f ->
