@@ -937,6 +937,50 @@ fun main() {
                     call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
+            get("/api/debug-qisat") {
+                val name = call.request.queryParameters["name"] ?: "شراب التوت"
+                try {
+                    val mainUrl = resolveQisatBase()
+                    val searchHtml = fetchHtml("$mainUrl/?s=${urlEncode(name)}", mainUrl)
+                    val sdoc = Jsoup.parse(searchHtml, mainUrl)
+                    val cands = posterSearchCandidates(sdoc, mainUrl)
+                    val target = pickBestMatchUrl(name, cands)
+                    var pageLen = 0
+                    var iframeSrcs = listOf<String>()
+                    var epLinks = listOf<String>()
+                    var counts = mapOf<String, Int>()
+                    var dataAttrs = listOf<String>()
+                    if (target != null) {
+                        val pageHtml = fetchHtml(target, mainUrl)
+                        pageLen = pageHtml.length
+                        val pdoc = Jsoup.parse(pageHtml, target)
+                        iframeSrcs = pdoc.select("iframe[src]").map { it.absUrl("src") }.take(10)
+                        epLinks = pdoc.select("a[href]").map { it.absUrl("href") to it.text().trim() }
+                            .filter { (h, t) -> h.contains("/episode/") || t.contains("الحلقة") || h.contains("/watch/") }
+                            .take(10).map { "${it.first} | ${it.second.take(30)}" }
+                        counts = mapOf(
+                            "serversList" to pdoc.select("ul.serversList li").size,
+                            "getEmbed" to pdoc.select("div.getEmbed").size,
+                            "postEp" to pdoc.select("article.postEp, div.postEp, a.ep-item").size,
+                            "iframe" to pdoc.select("iframe").size
+                        )
+                        dataAttrs = pdoc.select("[data-watch],[data-src],[data-link],[data-server]").take(10)
+                            .map { it.tagName() + " " + it.attributes().toString().take(120) }
+                    }
+                    call.respondText("{" +
+                        "\"base\":\"${jsonEscape(mainUrl)}\"," +
+                        "\"candidates\":[" + cands.take(5).joinToString(",") { "\"${jsonEscape(it.first.take(40))} -> ${jsonEscape(it.second.take(80))}\"" } + "]," +
+                        "\"target\":" + (if (target != null) "\"${jsonEscape(target)}\"" else "null") + "," +
+                        "\"pageLen\":$pageLen," +
+                        "\"counts\":{" + counts.entries.joinToString(",") { "\"${it.key}\":${it.value}" } + "}," +
+                        "\"iframeSrcs\":[" + iframeSrcs.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"epLinks\":[" + epLinks.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"dataAttrs\":[" + dataAttrs.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]" +
+                        "}", ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+            }
 
             get("/api/debug-host") {
                 val url = call.request.queryParameters["url"]
