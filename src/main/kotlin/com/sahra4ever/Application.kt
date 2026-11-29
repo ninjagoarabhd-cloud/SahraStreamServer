@@ -477,6 +477,65 @@ private suspend fun resolveMyCima(query: String): Map<String, String>? {
 
 // ==================== مصادر الأنمي + التركي ====================
 
+// بوابات + كشف النطاق الحيّ تلقائياً (نفس منطق عربسيد/MyCima)
+private val ANIME4UP_GATEWAYS = listOf("https://4i.nku67qv.shop", "https://w1.anime4up.rest", "https://anime4up.com", "https://anime4up.rest")
+private val WITANIME_GATEWAYS = listOf("https://witanime.site")
+private val QISAT_GATEWAYS = listOf("https://3iskk.xyz", "https://qesset.com")
+
+private var cachedAnime4upBase: Pair<String, Long>? = null
+private suspend fun resolveAnime4upBase(): String {
+    val now = System.currentTimeMillis()
+    cachedAnime4upBase?.let { (b, ts) -> if (now - ts < 600_000) return b }
+    for (g in ANIME4UP_GATEWAYS) {
+        try {
+            val resp = httpClient.get("$g/") { header("User-Agent", UA) }
+            if (resp.status.value != 200) continue
+            val body = resp.bodyAsText()
+            if (body.length < 5000 || isRealChallenge(body)) continue
+            val host = try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+            cachedAnime4upBase = host to now
+            return host
+        } catch (_: Exception) {}
+    }
+    throw IllegalStateException("ANIME4UP_ALL_GATEWAYS_FAILED")
+}
+
+private var cachedWitAnimeBase: Pair<String, Long>? = null
+private suspend fun resolveWitAnimeBase(): String {
+    val now = System.currentTimeMillis()
+    cachedWitAnimeBase?.let { (b, ts) -> if (now - ts < 600_000) return b }
+    for (g in WITANIME_GATEWAYS) {
+        try {
+            val resp = httpClient.get("$g/") { header("User-Agent", UA) }
+            if (resp.status.value != 200) continue
+            val body = resp.bodyAsText()
+            if (body.length < 5000 || isRealChallenge(body)) continue
+            val host = try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+            cachedWitAnimeBase = host to now
+            return host
+        } catch (_: Exception) {}
+    }
+    throw IllegalStateException("WITANIME_ALL_GATEWAYS_FAILED")
+}
+
+private var cachedQisatBase: Pair<String, Long>? = null
+private suspend fun resolveQisatBase(): String {
+    val now = System.currentTimeMillis()
+    cachedQisatBase?.let { (b, ts) -> if (now - ts < 600_000) return b }
+    for (g in QISAT_GATEWAYS) {
+        try {
+            val resp = httpClient.get("$g/") { header("User-Agent", UA) }
+            if (resp.status.value != 200) continue
+            val body = resp.bodyAsText()
+            if (body.length < 5000 || isRealChallenge(body)) continue
+            val host = try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+            cachedQisatBase = host to now
+            return host
+        } catch (_: Exception) {}
+    }
+    throw IllegalStateException("QISAT_ALL_GATEWAYS_FAILED")
+}
+
 private fun urlEncode(value: String): String = URLEncoder.encode(value, "UTF-8")
 
 private fun absUrl(baseUrl: String, raw: String): String {
@@ -501,7 +560,6 @@ private fun pickBestMatchUrl(query: String, candidates: List<Pair<String, String
         ?: candidates.first().second
 }
 
-// ✅ مُصحّح: الخانات العشر كاملة (٠١٢٣٤٥٦٧٨٩)
 private fun normalizeArabicDigits(input: String): String {
     val arabic = "٠١٢٣٤٥٦٧٨٩"
     val latin = "0123456789"
@@ -512,6 +570,28 @@ private fun normalizeArabicDigits(input: String): String {
 
 private fun resultMap(source: String, kind: String, url: String, referer: String): Map<String, String> =
     mapOf("source" to source, "kind" to kind, "url" to url, "referer" to referer)
+
+// بحث Anime4up يجرب عدة مسارات (المرآة قد تستخدم /home8/)
+private suspend fun anime4upSearchCandidates(mainUrl: String, query: String): List<Pair<String, String>> {
+    val enc = urlEncode(query)
+    for (path in listOf("/?search_param=animes&s=$enc", "/home8/?search_param=animes&s=$enc", "/?s=$enc")) {
+        try {
+            val html = fetchHtml("$mainUrl$path", mainUrl)
+            val doc = Jsoup.parse(html, mainUrl)
+            val cands = doc.select("div.row.display-flex > div, div.anime-card-container").mapNotNull { card ->
+                val aTag = card.selectFirst("a[href*='/anime/']") ?: card.selectFirst("div.hover a") ?: card.selectFirst("a") ?: return@mapNotNull null
+                val href = absUrl(mainUrl, aTag.attr("href"))
+                if (href.isBlank()) return@mapNotNull null
+                val title = card.selectFirst("img")?.attr("alt")?.trim()?.ifEmpty { null }
+                    ?: card.selectFirst(".anime-card-title, h3, a")?.text()?.trim()?.ifEmpty { null }
+                    ?: return@mapNotNull null
+                title to href
+            }.distinctBy { it.second }
+            if (cands.isNotEmpty()) return cands
+        } catch (_: Exception) {}
+    }
+    return emptyList()
+}
 
 private suspend fun resolveStaticHost(embedUrl: String, referer: String, sourceName: String): Map<String, String>? {
     val cleanUrl = embedUrl.trim()
@@ -584,7 +664,7 @@ private fun extractWitAnimeTokens(jsonText: String, section: String): List<Strin
 }
 
 private suspend fun resolveWitAnimeBlocking(query: String): Map<String, String>? {
-    val mainUrl = "https://witanime.site"
+    val mainUrl = resolveWitAnimeBase()
     val targetUrl = if (query.startsWith("http")) query else {
         val searchHtml = fetchHtml("$mainUrl/browse?search=${urlEncode(query)}", mainUrl)
         val searchDoc = Jsoup.parse(searchHtml, mainUrl)
@@ -661,19 +741,9 @@ suspend fun resolveWitAnime(query: String): Map<String, String>? =
     withContext(Dispatchers.IO) { resolveWitAnimeBlocking(query) }
 
 suspend fun resolveAnime4up(query: String): Map<String, String>? {
-    val mainUrl = "https://w1.anime4up.rest"
+    val mainUrl = resolveAnime4upBase()
     var targetUrl = if (query.startsWith("http")) query else {
-        val searchHtml = fetchHtml("$mainUrl/?search_param=animes&s=${urlEncode(query)}", mainUrl)
-        val searchDoc = Jsoup.parse(searchHtml, mainUrl)
-        val candidates = searchDoc.select("div.row.display-flex > div, div.anime-card-container").mapNotNull { card ->
-            val aTag = card.selectFirst("a[href*='/anime/']") ?: card.selectFirst("div.hover a") ?: card.selectFirst("a") ?: return@mapNotNull null
-            val href = absUrl(mainUrl, aTag.attr("href"))
-            if (href.isBlank()) return@mapNotNull null
-            val title = card.selectFirst("img")?.attr("alt")?.trim()?.ifEmpty { null }
-                ?: card.selectFirst(".anime-card-title, h3, a")?.text()?.trim()?.ifEmpty { null }
-                ?: return@mapNotNull null
-            title to href
-        }.distinctBy { it.second }
+        val candidates = anime4upSearchCandidates(mainUrl, query)
         pickBestMatchUrl(query, candidates) ?: return null
     }
     var doc = Jsoup.parse(fetchHtml(targetUrl, mainUrl), targetUrl)
@@ -727,7 +797,7 @@ private fun parseQisatServersJson(jsonArrayOrObj: String): List<Pair<String, Str
 }
 
 suspend fun resolveQisatTv(query: String): Map<String, String>? {
-    val mainUrl = "https://qesset.com"
+    val mainUrl = resolveQisatBase()
     var targetUrl = if (query.startsWith("http")) query else {
         val searchHtml = fetchHtml("$mainUrl/?s=${urlEncode(query)}", mainUrl)
         val searchDoc = Jsoup.parse(searchHtml, mainUrl)
