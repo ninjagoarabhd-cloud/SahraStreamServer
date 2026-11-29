@@ -477,7 +477,6 @@ private suspend fun resolveMyCima(query: String): Map<String, String>? {
 
 // ==================== مصادر الأنمي + التركي ====================
 
-// بوابات + كشف النطاق الحيّ تلقائياً (نفس منطق عربسيد/MyCima)
 private val ANIME4UP_GATEWAYS = listOf("https://4i.nku67qv.shop", "https://w1.anime4up.rest", "https://anime4up.com", "https://anime4up.rest")
 private val WITANIME_GATEWAYS = listOf("https://witanime.site")
 private val QISAT_GATEWAYS = listOf("https://3iskk.xyz", "https://qesset.com")
@@ -571,22 +570,35 @@ private fun normalizeArabicDigits(input: String): String {
 private fun resultMap(source: String, kind: String, url: String, referer: String): Map<String, String> =
     mapOf("source" to source, "kind" to kind, "url" to url, "referer" to referer)
 
-// بحث Anime4up يجرب عدة مسارات (المرآة قد تستخدم /home8/)
+// ✅ استخراج بطاقات النتائج بشكل مستقل عن القالب: أي رابط يحوي poster بعنوان alt أو عنوان نصي
+private fun posterSearchCandidates(doc: Document, mainUrl: String): List<Pair<String, String>> {
+    val bad = listOf("/category/", "/page/", "/tag/", "/genre/", "/year/", "/status/", "/studio/",
+        "/season/", "/type/", "/country/", "/source/", "/version/", "/browse", "/home", "/login", "/register")
+    return doc.select("a[href]").mapNotNull { a ->
+        val href = absUrl(mainUrl, a.attr("href"))
+        if (!href.startsWith("http")) return@mapNotNull null
+        if (bad.any { href.contains(it) }) return@mapNotNull null
+        val img = a.selectFirst("img")
+        val title = img?.attr("alt")?.trim()?.ifEmpty { null }
+            ?: a.selectFirst("h1,h2,h3,h4,.title,.anime-card-title,strong")?.text()?.trim()?.ifEmpty { null }
+            ?: a.attr("title").trim().ifEmpty { null }
+            ?: a.text().trim().ifEmpty { null }
+            ?: return@mapNotNull null
+        if (img == null && a.text().trim().length < 3) return@mapNotNull null
+        title to href
+    }.distinctBy { it.second }
+}
+
+// بحث Anime4up يجرب عدة مسارات + استخراج مستقل عن القالب
 private suspend fun anime4upSearchCandidates(mainUrl: String, query: String): List<Pair<String, String>> {
     val enc = urlEncode(query)
     for (path in listOf("/?search_param=animes&s=$enc", "/home8/?search_param=animes&s=$enc", "/?s=$enc")) {
         try {
             val html = fetchHtml("$mainUrl$path", mainUrl)
             val doc = Jsoup.parse(html, mainUrl)
-            val cands = doc.select("div.row.display-flex > div, div.anime-card-container").mapNotNull { card ->
-                val aTag = card.selectFirst("a[href*='/anime/']") ?: card.selectFirst("div.hover a") ?: card.selectFirst("a") ?: return@mapNotNull null
-                val href = absUrl(mainUrl, aTag.attr("href"))
-                if (href.isBlank()) return@mapNotNull null
-                val title = card.selectFirst("img")?.attr("alt")?.trim()?.ifEmpty { null }
-                    ?: card.selectFirst(".anime-card-title, h3, a")?.text()?.trim()?.ifEmpty { null }
-                    ?: return@mapNotNull null
-                title to href
-            }.distinctBy { it.second }
+            val all = posterSearchCandidates(doc, mainUrl)
+            val anime = all.filter { it.second.contains("/anime/") }
+            val cands = anime.ifEmpty { all }
             if (cands.isNotEmpty()) return cands
         } catch (_: Exception) {}
     }
@@ -801,12 +813,9 @@ suspend fun resolveQisatTv(query: String): Map<String, String>? {
     var targetUrl = if (query.startsWith("http")) query else {
         val searchHtml = fetchHtml("$mainUrl/?s=${urlEncode(query)}", mainUrl)
         val searchDoc = Jsoup.parse(searchHtml, mainUrl)
-        val candidates = searchDoc.select("div.block-post").mapNotNull { el ->
-            val a = el.selectFirst("a") ?: return@mapNotNull null
-            val href = absUrl(mainUrl, a.attr("href"))
-            val title = el.selectFirst(".title, h3")?.text()?.trim()?.ifEmpty { null } ?: a.attr("title").trim().ifEmpty { null } ?: return@mapNotNull null
-            title to href
-        }.distinctBy { it.second }
+        val all = posterSearchCandidates(searchDoc, mainUrl)
+        val series = all.filter { it.second.contains("/series/") || it.second.contains("/episode/") }
+        val candidates = series.ifEmpty { all }
         pickBestMatchUrl(query, candidates) ?: return null
     }
     var doc = Jsoup.parse(fetchHtml(targetUrl, mainUrl), targetUrl)
