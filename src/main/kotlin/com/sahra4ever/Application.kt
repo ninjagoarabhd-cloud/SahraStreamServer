@@ -570,7 +570,6 @@ private fun normalizeArabicDigits(input: String): String {
 private fun resultMap(source: String, kind: String, url: String, referer: String): Map<String, String> =
     mapOf("source" to source, "kind" to kind, "url" to url, "referer" to referer)
 
-// ✅ استخراج بطاقات النتائج بشكل مستقل عن القالب: أي رابط يحوي poster بعنوان alt أو عنوان نصي
 private fun posterSearchCandidates(doc: Document, mainUrl: String): List<Pair<String, String>> {
     val bad = listOf("/category/", "/page/", "/tag/", "/genre/", "/year/", "/status/", "/studio/",
         "/season/", "/type/", "/country/", "/source/", "/version/", "/browse", "/home", "/login", "/register")
@@ -589,7 +588,6 @@ private fun posterSearchCandidates(doc: Document, mainUrl: String): List<Pair<St
     }.distinctBy { it.second }
 }
 
-// بحث Anime4up يجرب عدة مسارات + استخراج مستقل عن القالب
 private suspend fun anime4upSearchCandidates(mainUrl: String, query: String): List<Pair<String, String>> {
     val enc = urlEncode(query)
     for (path in listOf("/?search_param=animes&s=$enc", "/home8/?search_param=animes&s=$enc", "/?s=$enc")) {
@@ -824,21 +822,49 @@ suspend fun resolveQisatTv(query: String): Map<String, String>? {
         val fixed = absUrl(mainUrl, seriesLink)
         runCatching { doc = Jsoup.parse(fetchHtml(fixed, targetUrl), fixed); targetUrl = fixed }
     }
-    val isSeries = doc.select("article.postEp, div.postEp, a.ep-item").isNotEmpty() ||
-        targetUrl.contains("/series/") || targetUrl.contains("/yeni-show/")
+    
+    // ✅ التعديل الأول: استبدال كتلة isSeries/episodeUrl
+    val epAnchors = doc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/']")
+    val isSeries = epAnchors.isNotEmpty() ||
+        doc.select("article.postEp, div.postEp, a.ep-item").isNotEmpty() ||
+        targetUrl.contains("/series/") || targetUrl.contains("/yeni-show/") || targetUrl.contains("/tvshows/")
     val episodeUrl = if (isSeries) {
-        doc.select("article.postEp a, div.postEp a, a.ep-item").mapNotNull { a ->
-            val epHref = absUrl(mainUrl, a.attr("href"))
-            if (epHref.isBlank()) return@mapNotNull null
-            val epName = (a.selectFirst(".title")?.text()?.trim() ?: a.attr("title").trim())
-            val epNum = a.selectFirst(".episodeNum span:last-child")?.text()?.let { normalizeArabicDigits(it) }?.toIntOrNull()
-                ?: Regex("""(?:^|\s)(?:episode|ep|حلقة|الحلقة)\s*(\d+)(?:\s|$)""", RegexOption.IGNORE_CASE)
-                    .find(normalizeArabicDigits(epName))?.groupValues?.get(1)?.toIntOrNull()
-            epNum to epHref
-        }.distinctBy { it.second }.sortedBy { it.first ?: Int.MAX_VALUE }.firstOrNull()?.second ?: targetUrl
+        epAnchors.map { absUrl(mainUrl, it.attr("href")) }.distinct().firstOrNull()
+            ?: doc.select("article.postEp a, div.postEp a, a.ep-item").mapNotNull { a ->
+                val epHref = absUrl(mainUrl, a.attr("href"))
+                if (epHref.isBlank()) return@mapNotNull null
+                val epName = (a.selectFirst(".title")?.text()?.trim() ?: a.attr("title").trim())
+                val epNum = a.selectFirst(".episodeNum span:last-child")?.text()?.let { normalizeArabicDigits(it) }?.toIntOrNull()
+                    ?: Regex("""(?:^|\s)(?:episode|ep|حلقة|الحلقة)\s*(\d+)(?:\s|$)""", RegexOption.IGNORE_CASE)
+                        .find(normalizeArabicDigits(epName))?.groupValues?.get(1)?.toIntOrNull()
+                epNum to epHref
+            }.distinctBy { it.second }.sortedBy { it.first ?: Int.MAX_VALUE }.firstOrNull()?.second
+            ?: targetUrl
     } else targetUrl
 
     val epDoc = if (episodeUrl == targetUrl) doc else Jsoup.parse(fetchHtml(episodeUrl, targetUrl), episodeUrl)
+    
+    // ✅ التعديل الثاني: جمع عام لأي مشغل في صفحة الحلقة
+    val mainHost = mainUrl.substringAfter("://").substringBefore("/")
+    val embeds = mutableListOf<String>()
+    epDoc.select("iframe[src]").forEach { f ->
+        val s = f.absUrl("src")
+        if (s.startsWith("http") && !s.contains(mainHost)) embeds.add(s)
+    }
+    epDoc.select("[data-watch],[data-src],[data-link],[data-server],[data-embed]").forEach { el ->
+        listOf(el.attr("data-watch"), el.attr("data-src"), el.attr("data-link"), el.attr("data-server"), el.attr("data-embed"))
+            .forEach { v -> if (v.trim().startsWith("http")) embeds.add(v.trim()) }
+    }
+    epDoc.select("a[href]").forEach { a ->
+        val h = a.absUrl("href").lowercase()
+        if (h.contains("/embed") || h.contains("videoembed") || h.contains("turkvearab") || h.contains("arabveturk") ||
+            h.contains("iplayerhls") || h.contains("cdnplus") || h.contains("streamwish") || h.contains("streamruby") ||
+            h.contains("ok.ru") || h.contains("larhu")) embeds.add(a.absUrl("href"))
+    }
+    for (e in embeds.distinct()) {
+        resolveStaticHost(e, episodeUrl, "qisat")?.let { return it }
+    }
+    
     epDoc.selectFirst("div.getEmbed iframe, iframe[src*='embed'], iframe[src*='video']")?.attr("src")?.let { ifr ->
         val fixed = absUrl(mainUrl, ifr)
         if (fixed.isNotBlank() && !fixed.contains("facebook") && !fixed.contains("twitter"))
@@ -937,6 +963,7 @@ fun main() {
                     call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
+
             get("/api/debug-qisat") {
                 val name = call.request.queryParameters["name"] ?: "شراب التوت"
                 try {
