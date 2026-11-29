@@ -989,7 +989,7 @@ fun main() {
                     for (kw in listOf("iframe", "embed", "player", "video", "m3u8", ".mp4", "source")) {
                         var idx = epHtml.lowercase().indexOf(kw); var c = 0
                         while (idx >= 0 && c < 2) {
-                            hints.add(epHtml.substring(maxOf(0, idx - 60), minOf(epHtml.length, idx + 140)).replace('\n', ').replace('\r', '))
+                            hints.add(epHtml.substring(maxOf(0, idx - 60), minOf(epHtml.length, idx + 140)).replace("\n", " ").replace("\r", " "))
                             idx = epHtml.lowercase().indexOf(kw, idx + 1); c++
                         }
                     }
