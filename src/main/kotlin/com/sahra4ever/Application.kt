@@ -1260,7 +1260,81 @@ get("/api/debug-anime4up") {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
 }
-            get("/api/debug-host") {
+  get("/api/debug-witanime") {
+                val name = call.request.queryParameters["name"] ?: "Naruto"
+                val base = "https://witanime.site"
+                try {
+                    // (1) بحث ووردبريس القديم
+                    val searchUrl = "$base/?search_param=animes&s=${urlEncode(name)}"
+                    val searchHtml = runCatching { fetchHtml(searchUrl, base) }.getOrNull().orEmpty()
+                    val sDoc = Jsoup.parse(searchHtml, base)
+                    val cards = sDoc.select("div.anime-card-poster div.ehover6, div.anime-list-content div.anime-card-poster")
+                    val cardLinks = cards.mapNotNull { el ->
+                        val a = el.selectFirst("a") ?: return@mapNotNull null
+                        val href = absUrl(base, a.attr("href"))
+                        val title = el.selectFirst("img")?.attr("alt")?.trim()?.ifBlank { null } ?: a.text().trim()
+                        title to href
+                    }.take(6)
+                    val animeLinks = sDoc.select("a[href*='/anime/']").map { absUrl(base, it.attr("href")) }.distinct().take(6)
+                    // مقارنة: طريقة /browse الجديدة
+                    val browseHtml = runCatching { fetchHtml("$base/browse?search=${urlEncode(name)}", base) }.getOrNull().orEmpty()
+                    val browseAnimeCount = Jsoup.parse(browseHtml, base).select("a[href*='/anime/']").size
+                    val target = cardLinks.firstOrNull()?.second ?: animeLinks.firstOrNull()
+                    if (target == null) {
+                        call.respondText("{\"error\":\"NO_TARGET\",\"searchUrl\":\"${jsonEscape(searchUrl)}\",\"searchLen\":${searchHtml.length},\"cardsCount\":${cards.size},\"browseLen\":${browseHtml.length},\"browseAnimeCount\":$browseAnimeCount,\"animeLinks\":[" + animeLinks.joinToString(",") { "\"${jsonEscape(it.take(110))}\"" } + "]}", ContentType.Application.Json)
+                        return@get
+                    }
+                    // (2) صفحة الأنمي: حلقات بالقالب القديم أو الجديد
+                    val tDoc = Jsoup.parse(runCatching { fetchHtml(target, base) }.getOrNull().orEmpty(), target)
+                    val epOld = tDoc.select("div.episodes-card-title h3 a, div.ehover6 > div.episodes-card-title > h3 a").map { absUrl(base, it.attr("href")) }.distinct()
+                    val epWatch = tDoc.select("a[href*='/watch/']").map { absUrl(base, it.attr("href")) }.distinct()
+                    val epAny = tDoc.select("a[href*='/episode/']").map { absUrl(base, it.attr("href")) }.distinct()
+                    val epUrl = epOld.firstOrNull() ?: epWatch.firstOrNull() ?: epAny.firstOrNull()
+                    if (epUrl == null) {
+                        call.respondText("{\"error\":\"NO_EPISODE\",\"target\":\"${jsonEscape(target)}\",\"searchLen\":${searchHtml.length},\"cardsCount\":${cards.size},\"epOldCount\":${epOld.size},\"epWatchCount\":${epWatch.size},\"epAnyCount\":${epAny.size}}", ContentType.Application.Json)
+                        return@get
+                    }
+                    // (3)+(4) صفحة الحلقة: data-url Base64 أم CSRF؟
+                    val epHtml = runCatching { fetchHtml(epUrl, target) }.getOrNull().orEmpty()
+                    val epDoc = Jsoup.parse(epHtml, epUrl)
+                    val csrf = epDoc.selectFirst("meta[name=csrf-token]")?.attr("content")?.trim()?.ifBlank { null }
+                    val serverAs = epDoc.select("ul#episode-servers li a")
+                    val dataUrls = serverAs.mapNotNull { a -> a.attr("data-url").trim().ifBlank { null } }.take(6)
+                    val decoded = dataUrls.mapNotNull { runCatching { String(Base64.getDecoder().decode(it)) }.getOrNull() }.take(6)
+                    val onclickDecoded = serverAs.mapNotNull { a ->
+                        val oc = a.attr("onclick")
+                        if (oc.contains("'")) runCatching { String(Base64.getDecoder().decode(oc.substringAfter("'").substringBefore("'"))) }.getOrNull() else null
+                    }.take(4)
+                    val liWatchTokens = epDoc.select("ul#episode-servers li[data-watch]").map { it.attr("data-watch") }.take(4)
+                    val iframes = epDoc.select("iframe[src]").map { it.absUrl("src") }.take(6)
+                    val probeUrl = decoded.firstOrNull() ?: onclickDecoded.firstOrNull()
+                    val probeHtml = if (probeUrl != null && probeUrl.startsWith("http")) runCatching { fetchHtml(probeUrl, epUrl) }.getOrNull().orEmpty() else ""
+                    val probeM3u8 = Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(probeHtml)?.value
+                        ?: Regex("""file\s*:\s*["']([^"']+)["']""").find(probeHtml)?.groupValues?.get(1)
+                    val probeIframes = Jsoup.parse(probeHtml, probeUrl ?: epUrl).select("iframe[src]").map { it.absUrl("src") }.take(6)
+                    call.respondText("{" +
+                        "\"base\":\"${jsonEscape(base)}\",\"searchUrl\":\"${jsonEscape(searchUrl)}\",\"searchLen\":${searchHtml.length}," +
+                        "\"cardsCount\":${cards.size},\"cardLinks\":[" + cardLinks.joinToString(",") { "\"${jsonEscape(it.first.take(40))} -> ${jsonEscape(it.second.take(90))}\"" } + "]," +
+                        "\"browseAnimeCount\":$browseAnimeCount," +
+                        "\"target\":\"${jsonEscape(target)}\"," +
+                        "\"epOldCount\":${epOld.size},\"epWatchCount\":${epWatch.size},\"epAnyCount\":${epAny.size}," +
+                        "\"epUrl\":\"${jsonEscape(epUrl)}\",\"epLen\":${epHtml.length}," +
+                        "\"csrfPresent\":${csrf != null}," +
+                        "\"dataUrlsRaw\":[" + dataUrls.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"decodedUrls\":[" + decoded.joinToString(",") { "\"${jsonEscape(it.take(140))}\"" } + "]," +
+                        "\"onclickDecoded\":[" + onclickDecoded.joinToString(",") { "\"${jsonEscape(it.take(140))}\"" } + "]," +
+                        "\"liWatchTokens\":[" + liWatchTokens.joinToString(",") { "\"${jsonEscape(it.take(80))}\"" } + "]," +
+                        "\"iframes\":[" + iframes.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"probeUrl\":" + (if (probeUrl != null) "\"${jsonEscape(probeUrl.take(140))}\"" else "null") + "," +
+                        "\"probeLen\":${probeHtml.length}," +
+                        "\"probeM3u8\":" + (if (probeM3u8 != null) "\"${jsonEscape(probeM3u8.take(140))}\"" else "null") + "," +
+                        "\"probeIframes\":[" + probeIframes.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]" +
+                        "}", ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+            }          
+                                               get("/api/debug-host") {
                 val url = call.request.queryParameters["url"]
                 if (url.isNullOrBlank()) { call.respondText("{\"error\":\"no url\"}", ContentType.Application.Json); return@get }
                 try {
