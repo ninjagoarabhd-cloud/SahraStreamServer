@@ -666,7 +666,7 @@ private suspend fun resolveStaticHost(embedUrl: String, referer: String, sourceN
     val m3u8 = Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").find(unpacked)?.groupValues?.get(1)
         ?: Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(unpacked)?.value
         ?: Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").find(unpacked)?.value
-    if (!m3u8.isNullOrBlank()) return resultMap(sourceName, "m3u8", m3u8, cleanUrl)
+    if (!m3u8.isNullOrBlank()) return resultMap(sourceName, if (m3u8.contains(".mp4")) "video" else "m3u8", m3u8, cleanUrl)
     val innerIframe = Jsoup.parse(pageHtml, cleanUrl).selectFirst("iframe[src]")?.absUrl("src")
     if (!innerIframe.isNullOrBlank() && innerIframe != cleanUrl) {
         val r2 = resolvePackerM3u8(innerIframe)
@@ -677,7 +677,7 @@ private suspend fun resolveStaticHost(embedUrl: String, referer: String, sourceN
             val m2 = Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").find(u2)?.groupValues?.get(1)
                 ?: Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(u2)?.value
                 ?: Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").find(u2)?.value
-            if (!m2.isNullOrBlank()) return resultMap(sourceName, "m3u8", m2, innerIframe)
+            if (!m2.isNullOrBlank()) return resultMap(sourceName, if (m2.contains(".mp4")) "video" else "m3u8", m2, innerIframe)
         }
     }
     return null
