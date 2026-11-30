@@ -75,8 +75,8 @@ private fun isRealChallenge(body: String): Boolean {
     val low = body.lowercase()
     return low.contains("cf-chl-c") || low.contains("challenge-form") ||
         low.contains("just a moment") ||
-        low.contains("challenge-platform/scripts/jsd/main.js") ||
-        low.contains("__cf\$cv\$params") ||
+        (low.contains("challenge-platform/scripts/jsd/main.js") && body.length < 3000) ||
+        (low.contains("__cf\$cv\$params") && body.length < 3000) ||
         (low.contains("checking your browser") && body.length < 20000)
 }
 
@@ -481,7 +481,8 @@ private suspend fun resolveMyCima(query: String): Map<String, String>? {
 
 private val ANIME4UP_GATEWAYS = listOf("https://4i.nku67qv.shop", "https://w1.anime4up.rest", "https://anime4up.com", "https://anime4up.rest")
 private val WITANIME_GATEWAYS = listOf("https://witanime.site")
-private val QISAT_GATEWAYS = listOf("https://3iskk.xyz", "https://qesset.com")
+// ✅ ترتيب البوابات: qesset.com أولاً (القالب القديم السهل) ثم 3iskk.xyz (القالب الجديد)
+private val QISAT_GATEWAYS = listOf("https://qesset.com", "https://3iskk.xyz")
 
 private var cachedAnime4upBase: Pair<String, Long>? = null
 private suspend fun resolveAnime4upBase(): String {
@@ -535,6 +536,26 @@ private suspend fun resolveQisatBase(): String {
         } catch (_: Exception) {}
     }
     throw IllegalStateException("QISAT_ALL_GATEWAYS_FAILED")
+}
+
+// ✅ جديد: تجمع كل البوابات الحية (بدلاً من أول واحدة فقط)
+private var cachedQisatBases: Pair<List<String>, Long>? = null
+private suspend fun qisatBases(): List<String> {
+    val now = System.currentTimeMillis()
+    cachedQisatBases?.let { (b, ts) -> if (now - ts < 600_000) return b }
+    val out = mutableListOf<String>()
+    for (g in QISAT_GATEWAYS) {
+        try {
+            val resp = httpClient.get("$g/") { header("User-Agent", UA) }
+            if (resp.status.value != 200) continue
+            val body = resp.bodyAsText()
+            if (body.length < 5000 || isRealChallenge(body)) continue
+            val host = try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+            if (!out.contains(host)) out.add(host)
+        } catch (_: Exception) {}
+    }
+    cachedQisatBases = out to now
+    return out
 }
 
 private fun urlEncode(value: String): String = URLEncoder.encode(value, "UTF-8")
@@ -808,8 +829,8 @@ private fun parseQisatServersJson(jsonArrayOrObj: String): List<Pair<String, Str
     return result
 }
 
-suspend fun resolveQisatTv(query: String): Map<String, String>? {
-    val mainUrl = resolveQisatBase()
+// ✅ دالة العمل الأساسية على قاعدة واحدة (كانت تسمى resolveQisatTv سابقاً)
+private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<String, String>? {
     var targetUrl = if (query.startsWith("http")) query else {
         val searchHtml = fetchHtml("$mainUrl/?s=${urlEncode(query)}", mainUrl)
         val searchDoc = Jsoup.parse(searchHtml, mainUrl)
@@ -1004,6 +1025,14 @@ suspend fun resolveQisatTv(query: String): Map<String, String>? {
     return null
 }
 
+// ✅ غلاف جديد: يجرب كل قاعدة حية بالتتابع ويرجع أول نجاح
+suspend fun resolveQisatTv(query: String): Map<String, String>? {
+    for (base in qisatBases()) {
+        runCatching { resolveQisatOnBase(base, query) }.getOrNull()?.let { return it }
+    }
+    return null
+}
+
 private val watchCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
 
 fun main() {
@@ -1046,7 +1075,8 @@ fun main() {
             get("/api/debug-qisat") {
                 val name = call.request.queryParameters["name"] ?: "شراب التوت"
                 try {
-                    val mainUrl = resolveQisatBase()
+                    val bases = qisatBases()
+                    val mainUrl = bases.firstOrNull() ?: resolveQisatBase()
                     val mainHost = mainUrl.substringAfter("://").substringBefore("/")
                     val searchHtml = fetchHtml("$mainUrl/?s=${urlEncode(name)}", mainUrl)
                     val target = pickBestMatchUrl(name, posterSearchCandidates(Jsoup.parse(searchHtml, mainUrl), mainUrl))
@@ -1110,6 +1140,8 @@ fun main() {
                     val embHtml = embResp?.bodyAsText().orEmpty()
 
                     call.respondText("{" +
+                        "\"activeBase\":\"${jsonEscape(mainUrl)}\"," +
+                        "\"allBases\":[" + bases.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
                         "\"target\":\"${jsonEscape(target)}\"," +
                         "\"epUrl\":\"${jsonEscape(epUrl)}\",\"epStatus\":$epStatus,\"epFinal\":\"${jsonEscape(epFinal)}\"," +
                         "\"themeEmbedBase\":\"${jsonEscape(themeEmbedBase)}\"," +
