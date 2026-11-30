@@ -986,8 +986,7 @@ fun main() {
                     call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
-
-           get("/api/debug-qisat") {
+get("/api/debug-qisat") {
                 val name = call.request.queryParameters["name"] ?: "شراب التوت"
                 try {
                     val mainUrl = resolveQisatBase()
@@ -998,40 +997,74 @@ fun main() {
                     val epUrl = sDoc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/']")
                         .map { absUrl(target, it.attr("href")) }.distinct().firstOrNull()
                     if (epUrl == null) { call.respondText("{\"error\":\"NO_EPISODE_LINK\"}", ContentType.Application.Json); return@get }
-                    val epHtml = fetchHtml(epUrl, target)
-                    val embedUrl = Regex(""""embedUrl"\s*:\s*"([^"]+)"""").find(epHtml)?.groupValues?.get(1)
-                        ?: (epUrl.trimEnd('/') + "/embed/")
-                    val embHtml = fetchHtml(embedUrl, epUrl)
-                    val embDoc = Jsoup.parse(embHtml, embedUrl)
-                    val iframes = embDoc.select("iframe").map { it.outerHtml().take(250) }
-                    val urls = Regex("""https?://[^\s"'<>\\)]+""").findAll(embHtml).map { it.value }
-                        .filter { u ->
-                            val l = u.lowercase()
-                            l.contains("m3u8") || l.contains(".mp4") || l.contains("embed") || l.contains("player") ||
-                                l.contains("video") || l.contains("turk") || l.contains("arab") || l.contains("ok.ru") ||
-                                l.contains("cdn") || l.contains("watch")
-                        }.distinct().take(20)
-                    val hints = mutableListOf<String>()
-                    for (kw in listOf("file:", "sources", "token", "m3u8", "mp4", "iframe", "player")) {
-                        var idx = embHtml.lowercase().indexOf(kw); var c = 0
-                        while (idx >= 0 && c < 2) {
-                            hints.add(embHtml.substring(maxOf(0, idx - 80), minOf(embHtml.length, idx + 160)).replace("\n", " ").replace("\r", " "))
-                            idx = embHtml.lowercase().indexOf(kw, idx + 1); c++
+
+                    val epResp = httpClient.get(epUrl) { header("User-Agent", UA); header("Referer", target) }
+                    val epHtml = epResp.bodyAsText()
+                    val epStatus = epResp.status.value
+                    val epFinal = epResp.request.url.toString()
+                    val epDoc = Jsoup.parse(epHtml, epUrl)
+
+                    // (1) data-* attributes
+                    val dataAttrs = epDoc.select("[data-watch],[data-embed],[data-src],[data-link],[data-server],[data-url]")
+                        .map { it.outerHtml().take(200) }.take(10)
+
+                    // (1) inline scripts hints
+                    val inlineHints = mutableListOf<String>()
+                    epDoc.select("script:not([src])").forEach { sc ->
+                        val t = sc.html()
+                        for (kw in listOf("m3u8", ".mp4", "servers", "admin-ajax", "embed", "eval(", "token", "nonce", "cl_ajax", "cl_se_eps", "cl_theme", "/see/")) {
+                            val idx = t.lowercase().indexOf(kw.lowercase())
+                            if (idx >= 0) inlineHints.add(kw + " :: " + t.substring(maxOf(0, idx - 80), minOf(t.length, idx + 220)).replace("\n", " ").replace("\r", " "))
                         }
                     }
+
+                    // (4) probe theme JS bundle
+                    val bundleSrc = epDoc.selectFirst("script#brooksscripts-js")?.attr("abs:src")
+                        ?: epDoc.selectFirst("script[src*='3skneew']")?.attr("abs:src")
+                        ?: epDoc.selectFirst("script[src*='/themes/']")?.attr("abs:src")
+                    val bundleHints = mutableListOf<String>()
+                    if (bundleSrc != null) {
+                        val bHtml = runCatching { fetchHtml(bundleSrc, epUrl) }.getOrNull().orEmpty()
+                        for (kw in listOf("m3u8", ".mp4", "admin-ajax", "action:", "action =", "embed", "/see/", "nonce", "post_id", "server")) {
+                            val idx = bHtml.lowercase().indexOf(kw.lowercase())
+                            if (idx >= 0) bundleHints.add(kw + " :: " + bHtml.substring(maxOf(0, idx - 100), minOf(bHtml.length, idx + 240)).replace("\n", " ").replace("\r", " "))
+                        }
+                    }
+
+                    // (3) /see/ probe with status + finalUrl
+                    val seeUrl = epUrl.trimEnd('/') + "/see/"
+                    val seeResp = runCatching { httpClient.get(seeUrl) { header("User-Agent", UA); header("Referer", epUrl) } }.getOrNull()
+                    val seeStatus = seeResp?.status?.value ?: -1
+                    val seeFinal = seeResp?.request?.url?.toString() ?: ""
+                    val seeHtml = seeResp?.bodyAsText().orEmpty()
+                    val seeIframes = Jsoup.parse(seeHtml, seeUrl).select("iframe").map { it.outerHtml().take(250) }
+
+                    // (2)+(3) /embed/ probe with status + head/tail
+                    val embedUrl = Regex(""""embedUrl"\s*:\s*"([^"]+)"""").find(epHtml)?.groupValues?.get(1)
+                        ?: (epUrl.trimEnd('/') + "/embed/")
+                    val embResp = runCatching { httpClient.get(embedUrl) { header("User-Agent", UA); header("Referer", epUrl) } }.getOrNull()
+                    val embStatus = embResp?.status?.value ?: -1
+                    val embFinal = embResp?.request?.url?.toString() ?: ""
+                    val embHtml = embResp?.bodyAsText().orEmpty()
+
                     call.respondText("{" +
-                        "\"embedUrl\":\"${jsonEscape(embedUrl)}\"," +
-                        "\"embLen\":${embHtml.length}," +
-                        "\"iframes\":[" + iframes.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
-                        "\"urls\":[" + urls.joinToString(",") { "\"${jsonEscape(it.take(140))}\"" } + "]," +
-                        "\"hints\":[" + hints.take(12).joinToString(",") { "\"${jsonEscape(it.take(220))}\"" } + "]," +
-                        "\"raw\":\"" + jsonEscape(embHtml) + "\"" +
+                        "\"target\":\"${jsonEscape(target)}\"," +
+                        "\"epUrl\":\"${jsonEscape(epUrl)}\",\"epStatus\":$epStatus,\"epFinal\":\"${jsonEscape(epFinal)}\"," +
+                        "\"dataAttrs\":[" + dataAttrs.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"inlineHints\":[" + inlineHints.take(10).joinToString(",") { "\"${jsonEscape(it.take(280))}\"" } + "]," +
+                        "\"bundleSrc\":" + (if (bundleSrc != null) "\"${jsonEscape(bundleSrc)}\"" else "null") + "," +
+                        "\"bundleHints\":[" + bundleHints.take(8).joinToString(",") { "\"${jsonEscape(it.take(300))}\"" } + "]," +
+                        "\"seeUrl\":\"${jsonEscape(seeUrl)}\",\"seeStatus\":$seeStatus,\"seeFinal\":\"${jsonEscape(seeFinal)}\",\"seeLen\":${seeHtml.length}," +
+                        "\"seeIframes\":[" + seeIframes.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"embedUrl\":\"${jsonEscape(embedUrl)}\",\"embStatus\":$embStatus,\"embFinal\":\"${jsonEscape(embFinal)}\",\"embLen\":${embHtml.length}," +
+                        "\"rawHead\":\"${jsonEscape(embHtml.take(1500))}\"," +
+                        "\"rawTail\":\"${jsonEscape(embHtml.takeLast(2000))}\"" +
                         "}", ContentType.Application.Json)
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
-                                         } 
-
+                                         }
+           
             get("/api/debug-host") {
                 val url = call.request.queryParameters["url"]
                 if (url.isNullOrBlank()) { call.respondText("{\"error\":\"no url\"}", ContentType.Application.Json); return@get }
