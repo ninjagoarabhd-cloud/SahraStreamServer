@@ -481,7 +481,6 @@ private suspend fun resolveMyCima(query: String): Map<String, String>? {
 
 private val ANIME4UP_GATEWAYS = listOf("https://4i.nku67qv.shop", "https://w1.anime4up.rest", "https://anime4up.com", "https://anime4up.rest")
 private val WITANIME_GATEWAYS = listOf("https://witanime.site")
-// ✅ ترتيب البوابات: qesset.com أولاً (القالب القديم السهل) ثم 3iskk.xyz (القالب الجديد)
 private val QISAT_GATEWAYS = listOf("https://qesset.com", "https://esheeeq.my", "https://3iskk.xyz")
 
 private var cachedAnime4upBase: Pair<String, Long>? = null
@@ -538,7 +537,6 @@ private suspend fun resolveQisatBase(): String {
     throw IllegalStateException("QISAT_ALL_GATEWAYS_FAILED")
 }
 
-// ✅ جديد: تجمع كل البوابات الحية (بدلاً من أول واحدة فقط)
 private var cachedQisatBases: Pair<List<String>, Long>? = null
 private suspend fun qisatBases(): List<String> {
     val now = System.currentTimeMillis()
@@ -661,12 +659,27 @@ private suspend fun resolveStaticHost(embedUrl: String, referer: String, sourceN
             resolveMixDrop(cleanUrl)?.let { return resultMap(sourceName, "video", it.first, it.second) }
     }
 
+    // ✅ Vdesk / Vidspeed / Anafast وأي مضيف غير معروف: packer ثم file: ثم أي m3u8/mp4 ثم iframe داخلي
     resolvePackerM3u8(cleanUrl)?.let { return resultMap(sourceName, "m3u8", it.first, it.second) }
     val pageHtml = runCatching { fetchHtml(cleanUrl, referer) }.getOrNull() ?: return null
     val unpacked = unpackPacker(pageHtml) ?: pageHtml
     val m3u8 = Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").find(unpacked)?.groupValues?.get(1)
         ?: Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(unpacked)?.value
+        ?: Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").find(unpacked)?.value
     if (!m3u8.isNullOrBlank()) return resultMap(sourceName, "m3u8", m3u8, cleanUrl)
+    val innerIframe = Jsoup.parse(pageHtml, cleanUrl).selectFirst("iframe[src]")?.absUrl("src")
+    if (!innerIframe.isNullOrBlank() && innerIframe != cleanUrl) {
+        val r2 = resolvePackerM3u8(innerIframe)
+        if (r2 != null) return resultMap(sourceName, "m3u8", r2.first, r2.second)
+        val p2 = runCatching { fetchHtml(innerIframe, cleanUrl) }.getOrNull()
+        if (p2 != null) {
+            val u2 = unpackPacker(p2) ?: p2
+            val m2 = Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").find(u2)?.groupValues?.get(1)
+                ?: Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(u2)?.value
+                ?: Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").find(u2)?.value
+            if (!m2.isNullOrBlank()) return resultMap(sourceName, "m3u8", m2, innerIframe)
+        }
+    }
     return null
 }
 
@@ -829,13 +842,12 @@ private fun parseQisatServersJson(jsonArrayOrObj: String): List<Pair<String, Str
     return result
 }
 
-// ✅ دالة العمل الأساسية على قاعدة واحدة (كانت تسمى resolveQisatTv سابقاً)
 private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<String, String>? {
     var targetUrl = if (query.startsWith("http")) query else {
         val searchHtml = fetchHtml("$mainUrl/?s=${urlEncode(query)}", mainUrl)
         val searchDoc = Jsoup.parse(searchHtml, mainUrl)
         val all = posterSearchCandidates(searchDoc, mainUrl)
-        val series = all.filter { it.second.contains("/series/") || it.second.contains("/episode/") || it.second.contains("/watch/episodes/") }
+        val series = all.filter { it.second.contains("/series/") || it.second.contains("/episode/") || it.second.contains("/watch/episodes/") || it.second.contains("/watch/") }
         val candidates = series.ifEmpty { all }
         pickBestMatchUrl(query, candidates) ?: return null
     }
@@ -845,8 +857,18 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
         val fixed = absUrl(mainUrl, seriesLink)
         runCatching { doc = Jsoup.parse(fetchHtml(fixed, targetUrl), fixed); targetUrl = fixed }
     }
-    
-    val epAnchors = doc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/']")
+
+    // ✅ التقاط روابط الحلقات بأي نمط: /watch/episodes/ أو /watch/{سلج-فيه-الحلقة}
+    val epAnchors = doc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/'], a[href*='/watch/']").filter { a ->
+        val h = absUrl(mainUrl, a.attr("href"))
+        if (h == targetUrl || h.contains("/tvshows/") || h.contains("/series/") || h.contains("/movies/")) false
+        else {
+            val t = a.text()
+            val hd = runCatching { URLDecoder.decode(a.attr("href"), "UTF-8") }.getOrDefault(a.attr("href"))
+            t.contains("الحلقة") || hd.contains("الحلقة") || hd.contains("episode-") || hd.contains("-episode-") ||
+                Regex("""حلقة\s*\d+""").find(t) != null || Regex("""[-/](\d{1,4})/?$""").find(hd) != null
+        }
+    }
     val isSeries = epAnchors.isNotEmpty() ||
         doc.select("article.postEp, div.postEp, a.ep-item").isNotEmpty() ||
         targetUrl.contains("/series/") || targetUrl.contains("/yeni-show/") || targetUrl.contains("/tvshows/")
@@ -864,64 +886,60 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
             ?: targetUrl
     } else targetUrl
 
-    // ✅ الحصول على HTML الخام لصفحة الحلقة (لـ cl_theme.embed + data-post/nume/type)
-    val epHtmlRaw = if (episodeUrl == targetUrl) "" else fetchHtml(episodeUrl, targetUrl)
-    val epDoc = if (episodeUrl == targetUrl) doc else Jsoup.parse(epHtmlRaw, episodeUrl)
-    
-    // ✅ قراءة cl_theme.embed من inline script
-    val themeEmbedBase = Regex("""cl_theme\s*=\s*\{\s*"embed"\s*:\s*"([^"]+)"""").find(epHtmlRaw)?.groupValues?.get(1)
-        ?.replace("\\/", "/")
-        ?: (mainUrl.trimEnd('/') + "/")
-    
-    // ✅ قراءة cl_se_eps (قد يعطي se/ep للأرقام)
-    val clSeEps = Regex("""cl_se_eps\s*=\s*\{([^}]+)\}""").find(epHtmlRaw)?.groupValues?.get(1)
-    
-    // ✅ 🔑 المفتاح الحقيقي: جمع data-post/nume/type من أزرار السيرفرات في صفحة الحلقة
-    // المشغل يبني: cl_theme.embed + "embed/" + nume + "/" + post + "/" + (type=="tv" ? "2" : "1") + "/"
-    val themeEmbedCandidates = mutableListOf<String>()
-    epDoc.select("[data-post]").forEach { el ->
-        val post = el.attr("data-post").trim()
-        val nume = el.attr("data-nume").trim()
-        val type = el.attr("data-type").trim().lowercase()
-        if (post.isNotEmpty() && nume.isNotEmpty()) {
+    // ✅ تنقيب صفحة الحلقة + صفحة /see/ (أزرار Vdesk/Cdnplus/Vidspeed/Anafast موجودة هناك)
+    val epHtmlRaw = runCatching { fetchHtml(episodeUrl, targetUrl) }.getOrNull().orEmpty()
+    val epDoc = Jsoup.parse(epHtmlRaw, episodeUrl)
+    val seeUrl = if (episodeUrl.endsWith("/see/")) episodeUrl else episodeUrl.trimEnd('/') + "/see/"
+    val seeHtml = if (seeUrl != episodeUrl) runCatching { fetchHtml(seeUrl, episodeUrl) }.getOrNull().orEmpty() else epHtmlRaw
+    val seeDoc = Jsoup.parse(seeHtml, seeUrl)
+    val minePages = listOf(epDoc to episodeUrl, seeDoc to seeUrl)
+
+    for ((pg, pgUrl) in minePages) {
+        val pageHtml = if (pgUrl == seeUrl) seeHtml else epHtmlRaw
+        if (pageHtml.isBlank()) continue
+        val themeEmbedBase = Regex("""cl_theme\s*=\s*\{\s*"embed"\s*:\s*"([^"]+)"""").find(pageHtml)?.groupValues?.get(1)
+            ?.replace("\\/", "/") ?: (mainUrl.trimEnd('/') + "/")
+        val cands = mutableListOf<String>()
+        pg.select("[data-post]").forEach { el ->
+            val post = el.attr("data-post").trim(); val nume = el.attr("data-nume").trim()
+            val type = el.attr("data-type").trim().lowercase()
             val tail = if (type == "tv" || type == "serie" || type == "series") "2" else "1"
-            // النمط الأصلي من JS: embed/{nume}/{post}/{tail}/
-            themeEmbedCandidates.add(themeEmbedBase.trimEnd('/') + "/embed/" + nume + "/" + post + "/" + tail + "/")
-            // احتياط (بعض الثيمات تعكس الترتيب)
-            themeEmbedCandidates.add(themeEmbedBase.trimEnd('/') + "/embed/" + post + "/" + nume + "/" + tail + "/")
-        } else if (post.isNotEmpty()) {
-            themeEmbedCandidates.add(themeEmbedBase.trimEnd('/') + "/embed/" + post + "/")
+            if (post.isNotEmpty() && nume.isNotEmpty()) {
+                cands.add(themeEmbedBase.trimEnd('/') + "/embed/" + nume + "/" + post + "/" + tail + "/")
+                cands.add(themeEmbedBase.trimEnd('/') + "/embed/" + post + "/" + nume + "/" + tail + "/")
+            } else if (post.isNotEmpty()) cands.add(themeEmbedBase.trimEnd('/') + "/embed/" + post + "/")
+        }
+        pg.select("iframe[src]").forEach { f -> val s = f.absUrl("src"); if (s.startsWith("http")) cands.add(s) }
+        pg.select("[data-src],[data-embed],[data-link],[data-watch],[data-server]").forEach { el ->
+            listOf(el.attr("data-src"), el.attr("data-embed"), el.attr("data-link"), el.attr("data-watch"), el.attr("data-server"))
+                .forEach { v -> if (v.trim().startsWith("http")) cands.add(v.trim()) }
+        }
+        Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").findAll(pageHtml).take(3).forEach { cands.add(it.value) }
+        Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").findAll(pageHtml).take(3).forEach { cands.add(it.value) }
+        for (c in cands.distinct()) {
+            resolveStaticHost(c, pgUrl, "qisat")?.let { return it }
+        }
+        // ✅ مستوى ثانٍ: افتح صفحات الـ embed المجمّعة وانقّب iframes الداخلية (Vdesk/Vidspeed/Anafast)
+        for (c in cands.distinct().take(8)) {
+            runCatching {
+                val html = fetchHtml(c, pgUrl)
+                if (!isRealChallenge(html) && html.length > 200) {
+                    val d2 = Jsoup.parse(html, c)
+                    val inner = mutableListOf<String>()
+                    d2.select("iframe[src]").forEach { f -> val s = f.absUrl("src"); if (s.startsWith("http")) inner.add(s) }
+                    d2.select("[data-src],[data-embed],[data-link]").forEach { el ->
+                        listOf(el.attr("data-src"), el.attr("data-embed"), el.attr("data-link"))
+                            .forEach { v -> if (v.trim().startsWith("http")) inner.add(v.trim()) }
+                    }
+                    Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(html)?.value?.let { inner.add(it) }
+                    Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").find(html)?.value?.let { inner.add(it) }
+                    for (i2 in inner.distinct()) resolveStaticHost(i2, c, "qisat")?.let { return it }
+                }
+            }
         }
     }
-    
-    // ✅ محاولة كل embed URL من النمط الحقيقي
-    for (u in themeEmbedCandidates.distinct()) {
-        val found = runCatching {
-            val html = fetchHtml(u, episodeUrl)
-            if (isRealChallenge(html) || html.length < 200) return@runCatching null
-            val d = Jsoup.parse(html, u)
-            val cands = mutableListOf<String>()
-            d.select("iframe[src]").forEach { f ->
-                val s = f.absUrl("src")
-                if (s.startsWith("http")) cands.add(s)
-            }
-            d.select("[data-src],[data-embed],[data-link],[data-watch],[data-server]").forEach { el2 ->
-                val v = listOf(el2.attr("data-src"), el2.attr("data-embed"), el2.attr("data-link"),
-                    el2.attr("data-watch"), el2.attr("data-server"))
-                    .firstOrNull { it.trim().startsWith("http") }?.trim()
-                if (v != null) cands.add(v)
-            }
-            Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(html)?.value?.let { cands.add(it) }
-            Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").find(html)?.value?.let { cands.add(it) }
-            for (c in cands.distinct()) {
-                resolveStaticHost(c, u, "qisat")?.let { return@runCatching it }
-            }
-            null
-        }.getOrNull()
-        if (found != null) return found
-    }
-    
-    // ✅ Fallback: محاولة /embed/ الكلاسيكي من JSON-LD
+
+    // ✅ Fallback: /embed/ الكلاسيكي من JSON-LD
     val embedUrlFallback = Regex(""""embedUrl"\s*:\s*"([^"]+)"""").find(epHtmlRaw)?.groupValues?.get(1)
         ?: (episodeUrl.trimEnd('/') + "/embed/")
     runCatching {
@@ -943,8 +961,8 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
             }
         }
     }
-    
-    // ✅ جمع عام لأي مشغل في صفحة الحلقة نفسها
+
+    // ✅ جمع عام من صفحة الحلقة
     val mainHost = mainUrl.substringAfter("://").substringBefore("/")
     val embeds = mutableListOf<String>()
     epDoc.select("iframe[src]").forEach { f ->
@@ -959,12 +977,13 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
         val h = a.absUrl("href").lowercase()
         if (h.contains("/embed") || h.contains("/see") || h.contains("videoembed") || h.contains("turkvearab") || h.contains("arabveturk") ||
             h.contains("iplayerhls") || h.contains("cdnplus") || h.contains("streamwish") || h.contains("streamruby") ||
+            h.contains("vdesk") || h.contains("vidspeed") || h.contains("anafast") ||
             h.contains("ok.ru") || h.contains("larhu")) embeds.add(a.absUrl("href"))
     }
     for (e in embeds.distinct()) {
         resolveStaticHost(e, episodeUrl, "qisat")?.let { return it }
     }
-    
+
     epDoc.selectFirst("div.getEmbed iframe, iframe[src*='embed'], iframe[src*='video']")?.attr("src")?.let { ifr ->
         val fixed = absUrl(mainUrl, ifr)
         if (fixed.isNotBlank() && !fixed.contains("facebook") && !fixed.contains("twitter"))
@@ -1025,7 +1044,6 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
     return null
 }
 
-// ✅ غلاف جديد: يجرب كل قاعدة حية بالتتابع ويرجع أول نجاح
 suspend fun resolveQisatTv(query: String): Map<String, String>? {
     for (base in qisatBases()) {
         runCatching { resolveQisatOnBase(base, query) }.getOrNull()?.let { return it }
@@ -1082,8 +1100,8 @@ fun main() {
                     val target = pickBestMatchUrl(name, posterSearchCandidates(Jsoup.parse(searchHtml, mainUrl), mainUrl))
                     if (target == null) { call.respondText("{\"error\":\"NO_TARGET\"}", ContentType.Application.Json); return@get }
                     val sDoc = Jsoup.parse(fetchHtml(target, mainUrl), target)
-                    val epUrl = sDoc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/']")
-                        .map { absUrl(target, it.attr("href")) }.distinct().firstOrNull()
+                    val epUrl = sDoc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/'], a[href*='/watch/']")
+                        .map { absUrl(target, it.attr("href")) }.distinct().firstOrNull { it != target && !it.contains("/tvshows/") }
                     if (epUrl == null) { call.respondText("{\"error\":\"NO_EPISODE_LINK\"}", ContentType.Application.Json); return@get }
 
                     val epResp = httpClient.get(epUrl) { header("User-Agent", UA); header("Referer", target) }
@@ -1091,68 +1109,47 @@ fun main() {
                     val epStatus = epResp.status.value
                     val epFinal = epResp.request.url.toString()
                     val epDoc = Jsoup.parse(epHtml, epUrl)
+                    val seeUrl = if (epUrl.endsWith("/see/")) epUrl else epUrl.trimEnd('/') + "/see/"
+                    val seeHtml = runCatching { fetchHtml(seeUrl, epUrl) }.getOrNull().orEmpty()
+                    val seeDoc = Jsoup.parse(seeHtml, seeUrl)
 
-                    val dataAttrs = epDoc.select("[data-post],[data-nume],[data-type],[data-watch],[data-embed],[data-src],[data-link],[data-server],[data-url]")
+                    val dataAttrs = (epDoc.select("[data-post],[data-nume],[data-type]") + seeDoc.select("[data-post],[data-nume],[data-type]"))
                         .map { it.outerHtml().take(220) }.take(15)
+                    val seeServers = seeDoc.select("a,button,li,div").filter { el ->
+                        val t = el.text().trim()
+                        t.contains("Vdesk", true) || t.contains("Cdnplus", true) || t.contains("Vidspeed", true) || t.contains("Anafast", true)
+                    }.take(8).map { it.outerHtml().take(220) }
 
-                    val inlineHints = mutableListOf<String>()
-                    epDoc.select("script:not([src])").forEach { sc ->
-                        val t = sc.html()
-                        for (kw in listOf("m3u8", ".mp4", "servers", "admin-ajax", "embed", "eval(", "token", "nonce", "cl_ajax", "cl_se_eps", "cl_theme", "/see/")) {
-                            val idx = t.lowercase().indexOf(kw.lowercase())
-                            if (idx >= 0) inlineHints.add(kw + " :: " + t.substring(maxOf(0, idx - 80), minOf(t.length, idx + 220)).replace("\n", " ").replace("\r", " "))
-                        }
-                    }
-
-                    val bundleSrc = epDoc.selectFirst("script#brooksscripts-js")?.attr("abs:src")
-                        ?: epDoc.selectFirst("script[src*='3skneew']")?.attr("abs:src")
-                        ?: epDoc.selectFirst("script[src*='/themes/']")?.attr("abs:src")
-                    val bundleHints = mutableListOf<String>()
-                    if (bundleSrc != null) {
-                        val bHtml = runCatching { fetchHtml(bundleSrc, epUrl) }.getOrNull().orEmpty()
-                        for (kw in listOf("m3u8", ".mp4", "admin-ajax", "action:", "action =", "embed", "/see/", "nonce", "post_id", "server", "data-type", "data-post", "data-nume")) {
-                            val idx = bHtml.lowercase().indexOf(kw.lowercase())
-                            if (idx >= 0) bundleHints.add(kw + " :: " + bHtml.substring(maxOf(0, idx - 100), minOf(bHtml.length, idx + 240)).replace("\n", " ").replace("\r", " "))
-                        }
-                    }
-
-                    // ✅ استخراج cl_theme.embed + data-post/nume/type + بناء embed URLs
                     val themeEmbedBase = Regex("""cl_theme\s*=\s*\{\s*"embed"\s*:\s*"([^"]+)"""").find(epHtml)?.groupValues?.get(1)
-                        ?.replace("\\/", "/")
-                        ?: (mainUrl.trimEnd('/') + "/")
+                        ?.replace("\\/", "/") ?: (mainUrl.trimEnd('/') + "/")
                     val builtEmbeds = mutableListOf<String>()
-                    epDoc.select("[data-post]").forEach { el ->
-                        val post = el.attr("data-post").trim()
-                        val nume = el.attr("data-nume").trim()
+                    (epDoc.select("[data-post]") + seeDoc.select("[data-post]")).forEach { el ->
+                        val post = el.attr("data-post").trim(); val nume = el.attr("data-nume").trim()
                         val type = el.attr("data-type").trim().lowercase()
                         if (post.isNotEmpty() && nume.isNotEmpty()) {
                             val tail = if (type == "tv" || type == "serie" || type == "series") "2" else "1"
                             builtEmbeds.add(themeEmbedBase.trimEnd('/') + "/embed/" + nume + "/" + post + "/" + tail + "/")
-                            builtEmbeds.add(themeEmbedBase.trimEnd('/') + "/embed/" + post + "/" + nume + "/" + tail + "/")
-                        } else if (post.isNotEmpty()) {
-                            builtEmbeds.add(themeEmbedBase.trimEnd('/') + "/embed/" + post + "/")
-                        }
+                        } else if (post.isNotEmpty()) builtEmbeds.add(themeEmbedBase.trimEnd('/') + "/embed/" + post + "/")
                     }
-                    val probeUrl = builtEmbeds.firstOrNull() ?: (epUrl.trimEnd('/') + "/embed/")
+                    val probeUrl = builtEmbeds.firstOrNull() ?: seeUrl
                     val embResp = runCatching { httpClient.get(probeUrl) { header("User-Agent", UA); header("Referer", epUrl) } }.getOrNull()
                     val embStatus = embResp?.status?.value ?: -1
-                    val embFinal = embResp?.request?.url?.toString() ?: ""
                     val embHtml = embResp?.bodyAsText().orEmpty()
+                    val embIframes = Jsoup.parse(embHtml, probeUrl).select("iframe[src]").map { it.absUrl("src") }.take(8)
 
                     call.respondText("{" +
                         "\"activeBase\":\"${jsonEscape(mainUrl)}\"," +
                         "\"allBases\":[" + bases.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
                         "\"target\":\"${jsonEscape(target)}\"," +
-                        "\"epUrl\":\"${jsonEscape(epUrl)}\",\"epStatus\":$epStatus,\"epFinal\":\"${jsonEscape(epFinal)}\"," +
+                        "\"epUrl\":\"${jsonEscape(epUrl)}\",\"epStatus\":$epStatus," +
+                        "\"seeUrl\":\"${jsonEscape(seeUrl)}\",\"seeLen\":${seeHtml.length}," +
                         "\"themeEmbedBase\":\"${jsonEscape(themeEmbedBase)}\"," +
                         "\"dataAttrs\":[" + dataAttrs.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"seeServers\":[" + seeServers.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
                         "\"builtEmbeds\":[" + builtEmbeds.take(6).joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
-                        "\"inlineHints\":[" + inlineHints.take(10).joinToString(",") { "\"${jsonEscape(it.take(280))}\"" } + "]," +
-                        "\"bundleSrc\":" + (if (bundleSrc != null) "\"${jsonEscape(bundleSrc)}\"" else "null") + "," +
-                        "\"bundleHints\":[" + bundleHints.take(8).joinToString(",") { "\"${jsonEscape(it.take(300))}\"" } + "]," +
-                        "\"probeUrl\":\"${jsonEscape(probeUrl)}\",\"embStatus\":$embStatus,\"embFinal\":\"${jsonEscape(embFinal)}\",\"embLen\":${embHtml.length}," +
-                        "\"rawHead\":\"${jsonEscape(embHtml.take(1500))}\"," +
-                        "\"rawTail\":\"${jsonEscape(embHtml.takeLast(2000))}\"" +
+                        "\"probeUrl\":\"${jsonEscape(probeUrl)}\",\"embStatus\":$embStatus,\"embLen\":${embHtml.length}," +
+                        "\"embIframes\":[" + embIframes.joinToString(",") { "\"${jsonEscape(it.take(140))}\"" } + "]," +
+                        "\"rawHead\":\"${jsonEscape(embHtml.take(1200))}\"" +
                         "}", ContentType.Application.Json)
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
