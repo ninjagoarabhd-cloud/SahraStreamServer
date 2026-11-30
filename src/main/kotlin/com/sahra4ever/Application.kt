@@ -1155,7 +1155,67 @@ fun main() {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
-
+get("/api/debug-anime4up") {
+                val name = call.request.queryParameters["name"] ?: "Naruto"
+                try {
+                    val alive = mutableListOf<String>()
+                    for (g in ANIME4UP_GATEWAYS) {
+                        try {
+                            val r = httpClient.get("$g/") { header("User-Agent", UA) }
+                            if (r.status.value != 200) continue
+                            val b = r.bodyAsText()
+                            if (b.length < 5000 || isRealChallenge(b)) continue
+                            val h = try { URI(r.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+                            if (!alive.contains(h)) alive.add(h)
+                        } catch (_: Exception) {}
+                    }
+                    val mainUrl = alive.firstOrNull() ?: resolveAnime4upBase()
+                    val enc = urlEncode(name)
+                    var searchHtml = ""; var usedUrl = ""
+                    for (u in listOf("$mainUrl/?search_param=animes&s=$enc", "$mainUrl/home8/?search_param=animes&s=$enc", "$mainUrl/?s=$enc")) {
+                        val h = runCatching { fetchHtml(u, mainUrl) }.getOrNull().orEmpty()
+                        if (h.length > 3000) { searchHtml = h; usedUrl = u; break }
+                    }
+                    val sDoc = Jsoup.parse(searchHtml, mainUrl)
+                    val allC = posterSearchCandidates(sDoc, mainUrl)
+                    val animeC = allC.filter { it.second.contains("/anime/") }
+                    val target = pickBestMatchUrl(name, animeC.ifEmpty { allC })
+                    if (target == null) {
+                        call.respondText("{\"error\":\"NO_TARGET\",\"mainUrl\":\"${jsonEscape(mainUrl)}\",\"usedUrl\":\"${jsonEscape(usedUrl)}\",\"searchLen\":${searchHtml.length},\"candidates\":[" + allC.take(8).joinToString(",") { "\"${jsonEscape(it.first.take(40))} -> ${jsonEscape(it.second.take(80))}\"" } + "]}", ContentType.Application.Json)
+                        return@get
+                    }
+                    val tDoc = Jsoup.parse(fetchHtml(target, mainUrl), target)
+                    val epAnch = tDoc.select("a[href*='/episode/']").map { absUrl(mainUrl, it.attr("href")) }.distinct()
+                    val epUrl = epAnch.firstOrNull() ?: target
+                    val epHtml = runCatching { fetchHtml(epUrl, target) }.getOrNull().orEmpty()
+                    val epDoc = Jsoup.parse(epHtml, epUrl)
+                    val serverEls = epDoc.select("ul#episode-servers li, [data-watch], [data-embed], [data-src], [data-link]").take(10).map { it.outerHtml().take(200) }
+                    val iframes = epDoc.select("iframe[src]").map { it.absUrl("src") }.take(6)
+                    val firstServer = epDoc.selectFirst("[data-watch]")?.attr("data-watch")?.trim()?.ifBlank { null }
+                        ?: epDoc.selectFirst("ul#episode-servers li a")?.attr("href")?.trim()?.ifBlank { null }
+                        ?: epDoc.selectFirst("[data-embed]")?.attr("data-embed")?.trim()?.ifBlank { null }
+                    val probeHtml = if (firstServer != null && firstServer.startsWith("http")) runCatching { fetchHtml(firstServer, epUrl) }.getOrNull().orEmpty() else ""
+                    val probeIframes = Jsoup.parse(probeHtml, firstServer ?: epUrl).select("iframe[src]").map { it.absUrl("src") }.take(6)
+                    val probeM3u8 = Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(probeHtml)?.value
+                        ?: Regex("""file\s*:\s*["']([^"']+)["']""").find(probeHtml)?.groupValues?.get(1)
+                    call.respondText("{" +
+                        "\"mainUrl\":\"${jsonEscape(mainUrl)}\",\"alive\":[" + alive.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"usedUrl\":\"${jsonEscape(usedUrl)}\",\"searchLen\":${searchHtml.length}," +
+                        "\"candidates\":[" + allC.take(6).joinToString(",") { "\"${jsonEscape(it.first.take(40))} -> ${jsonEscape(it.second.take(80))}\"" } + "]," +
+                        "\"target\":\"${jsonEscape(target)}\"," +
+                        "\"epAnchors\":[" + epAnch.take(6).joinToString(",") { "\"${jsonEscape(it.take(110))}\"" } + "]," +
+                        "\"epUrl\":\"${jsonEscape(epUrl)}\",\"epLen\":${epHtml.length}," +
+                        "\"serverEls\":[" + serverEls.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"iframes\":[" + iframes.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"firstServer\":" + (if (firstServer != null) "\"${jsonEscape(firstServer.take(140))}\"" else "null") + "," +
+                        "\"probeLen\":${probeHtml.length}," +
+                        "\"probeIframes\":[" + probeIframes.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"probeM3u8\":" + (if (probeM3u8 != null) "\"${jsonEscape(probeM3u8.take(140))}\"" else "null") +
+                        "}", ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+}
             get("/api/debug-host") {
                 val url = call.request.queryParameters["url"]
                 if (url.isNullOrBlank()) { call.respondText("{\"error\":\"no url\"}", ContentType.Application.Json); return@get }
