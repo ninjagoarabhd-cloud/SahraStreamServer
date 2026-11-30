@@ -1210,9 +1210,12 @@ get("/api/debug-anime4up") {
                     val inlineHints = mutableListOf<String>()
                     epDoc.select("script:not([src])").forEach { sc ->
                         val t = sc.html()
-                        for (kw in listOf("data-watch", "admin-ajax", "action", "embed")) {
-                            val idx = t.lowercase().indexOf(kw.lowercase())
-                            if (idx >= 0) inlineHints.add(kw + " :: " + t.substring(maxOf(0, idx - 80), minOf(t.length, idx + 220)).replace("\n", " ").replace("\r", " "))
+                        for (kw in listOf("normalizeUrl", "resolvePath", "episode-player", ".src", "iframe", "embed/")) {
+                            var idx = t.lowercase().indexOf(kw.lowercase()); var c = 0
+                            while (idx >= 0 && c < 2) {
+                                inlineHints.add(kw + " :: " + t.substring(maxOf(0, idx - 120), minOf(t.length, idx + 500)).replace("\n", " ").replace("\r", " "))
+                                idx = t.lowercase().indexOf(kw.lowercase(), idx + 1); c++
+                            }
                         }
                     }
                     val ajaxProbes = mutableListOf<String>()
