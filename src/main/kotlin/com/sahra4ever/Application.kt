@@ -1024,7 +1024,8 @@ fun main() {
                         "\"embLen\":${embHtml.length}," +
                         "\"iframes\":[" + iframes.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
                         "\"urls\":[" + urls.joinToString(",") { "\"${jsonEscape(it.take(140))}\"" } + "]," +
-                        "\"hints\":[" + hints.take(12).joinToString(",") { "\"${jsonEscape(it.take(220))}\"" } + "]" +
+                        "\"hints\":[" + hints.take(12).joinToString(",") { "\"${jsonEscape(it.take(220))}\"" } + "]," +
+                        "\"raw\":\"" + jsonEscape(embHtml) + "\"" +
                         "}", ContentType.Application.Json)
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
