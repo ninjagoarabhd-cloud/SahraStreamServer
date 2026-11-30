@@ -1198,6 +1198,43 @@ get("/api/debug-anime4up") {
                     val probeIframes = Jsoup.parse(probeHtml, firstServer ?: epUrl).select("iframe[src]").map { it.absUrl("src") }.take(6)
                     val probeM3u8 = Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(probeHtml)?.value
                         ?: Regex("""file\s*:\s*["']([^"']+)["']""").find(probeHtml)?.groupValues?.get(1)
+                   val bundleSrc = epDoc.selectFirst("script[src*='/themes/']")?.absUrl("src")
+                    val bundleHints = mutableListOf<String>()
+                    if (bundleSrc != null) {
+                        val bHtml = runCatching { fetchHtml(bundleSrc, epUrl) }.getOrNull().orEmpty()
+                        for (kw in listOf("data-watch", "admin-ajax", "action", "embed", "ajax", "player")) {
+                            val idx = bHtml.lowercase().indexOf(kw.lowercase())
+                            if (idx >= 0) bundleHints.add(kw + " :: " + bHtml.substring(maxOf(0, idx - 100), minOf(bHtml.length, idx + 240)).replace("\n", " ").replace("\r", " "))
+                        }
+                    }
+                    val inlineHints = mutableListOf<String>()
+                    epDoc.select("script:not([src])").forEach { sc ->
+                        val t = sc.html()
+                        for (kw in listOf("data-watch", "admin-ajax", "action", "embed")) {
+                            val idx = t.lowercase().indexOf(kw.lowercase())
+                            if (idx >= 0) inlineHints.add(kw + " :: " + t.substring(maxOf(0, idx - 80), minOf(t.length, idx + 220)).replace("\n", " ").replace("\r", " "))
+                        }
+                    }
+                    val ajaxProbes = mutableListOf<String>()
+                    if (firstServer != null) {
+                        outer@ for (action in listOf("get_player", "anime_player", "get_embed", "ajax_get_player")) {
+                            for (param in listOf("server", "data-watch", "id")) {
+                                val resp = runCatching {
+                                    httpClient.post("$mainUrl/wp-admin/admin-ajax.php") {
+                                        header("Referer", epUrl)
+                                        header("X-Requested-With", "XMLHttpRequest")
+                                        header("Content-Type", "application/x-www-form-urlencoded")
+                                        setBody("action=$action&$param=$firstServer")
+                                    }
+                                }.getOrNull() ?: continue
+                                val body = resp.bodyAsText()
+                                if (body.isNotBlank() && body != "0" && body != "-1") {
+                                    ajaxProbes.add("$action/$param code=${resp.status.value} len=${body.length} :: " + body.take(150).replace("\n", " ").replace("\r", " "))
+                                }
+                                if (ajaxProbes.size >= 4) break@outer
+                            }
+                        }
+                    }
                     call.respondText("{" +
                         "\"mainUrl\":\"${jsonEscape(mainUrl)}\",\"alive\":[" + alive.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
                         "\"usedUrl\":\"${jsonEscape(usedUrl)}\",\"searchLen\":${searchHtml.length}," +
@@ -1210,7 +1247,11 @@ get("/api/debug-anime4up") {
                         "\"firstServer\":" + (if (firstServer != null) "\"${jsonEscape(firstServer.take(140))}\"" else "null") + "," +
                         "\"probeLen\":${probeHtml.length}," +
                         "\"probeIframes\":[" + probeIframes.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
-                        "\"probeM3u8\":" + (if (probeM3u8 != null) "\"${jsonEscape(probeM3u8.take(140))}\"" else "null") +
+                        "\"probeM3u8\":" + (if (probeM3u8 != null) "\"${jsonEscape(probeM3u8.take(140))}\"" else "null") + "," +
+                        "\"bundleSrc\":" + (if (bundleSrc != null) "\"${jsonEscape(bundleSrc)}\"" else "null") + "," +
+                        "\"bundleHints\":[" + bundleHints.take(6).joinToString(",") { "\"${jsonEscape(it.take(280))}\"" } + "]," +
+                        "\"inlineHints\":[" + inlineHints.take(6).joinToString(",") { "\"${jsonEscape(it.take(280))}\"" } + "]," +
+                        "\"ajaxProbes\":[" + ajaxProbes.joinToString(",") { "\"${jsonEscape(it.take(220))}\"" } + "]" +
                         "}", ContentType.Application.Json)
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
