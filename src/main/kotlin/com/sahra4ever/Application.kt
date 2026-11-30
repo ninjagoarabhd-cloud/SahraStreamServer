@@ -482,7 +482,7 @@ private suspend fun resolveMyCima(query: String): Map<String, String>? {
 private val ANIME4UP_GATEWAYS = listOf("https://4i.nku67qv.shop", "https://w1.anime4up.rest", "https://anime4up.com", "https://anime4up.rest")
 private val WITANIME_GATEWAYS = listOf("https://witanime.site")
 // ✅ ترتيب البوابات: qesset.com أولاً (القالب القديم السهل) ثم 3iskk.xyz (القالب الجديد)
-private val QISAT_GATEWAYS = listOf("https://qesset.com", "https://3iskk.xyz")
+private val QISAT_GATEWAYS = listOf("https://qesset.com", "https://esheeeq.my", "https://3iskk.xyz")
 
 private var cachedAnime4upBase: Pair<String, Long>? = null
 private suspend fun resolveAnime4upBase(): String {
