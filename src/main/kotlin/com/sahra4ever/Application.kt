@@ -1298,6 +1298,16 @@ get("/api/debug-anime4up") {
                     val epHtml = runCatching { fetchHtml(epUrl, target) }.getOrNull().orEmpty()
                     val epDoc = Jsoup.parse(epHtml, epUrl)
                     val csrf = epDoc.selectFirst("meta[name=csrf-token]")?.attr("content")?.trim()?.ifBlank { null }
+                    val sourcesResp = if (csrf != null) runCatching {
+                        httpClient.post("${epUrl.trimEnd('/')}/sources") {
+                            header("Referer", epUrl)
+                            header("X-CSRF-TOKEN", csrf)
+                            header("X-Requested-With", "XMLHttpRequest")
+                            header("Accept", "application/json")
+                        }
+                    }.getOrNull() else null
+                    val sourcesStatus = sourcesResp?.status?.value ?: -1
+                    val sourcesBody = sourcesResp?.bodyAsText().orEmpty()
                     val serverAs = epDoc.select("ul#episode-servers li a")
                     val dataUrls = serverAs.mapNotNull { a -> a.attr("data-url").trim().ifBlank { null } }.take(6)
                     val decoded = dataUrls.mapNotNull { runCatching { String(Base64.getDecoder().decode(it)) }.getOrNull() }.take(6)
@@ -1328,7 +1338,10 @@ get("/api/debug-anime4up") {
                         "\"probeUrl\":" + (if (probeUrl != null) "\"${jsonEscape(probeUrl.take(140))}\"" else "null") + "," +
                         "\"probeLen\":${probeHtml.length}," +
                         "\"probeM3u8\":" + (if (probeM3u8 != null) "\"${jsonEscape(probeM3u8.take(140))}\"" else "null") + "," +
-                        "\"probeIframes\":[" + probeIframes.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]" +
+                        "\"probeIframes\":[" + probeIframes.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"csrfToken\":" + (if (csrf != null) "\"${jsonEscape(csrf.take(60))}\"" else "null") + "," +
+                        "\"sourcesStatus\":$sourcesStatus,\"sourcesLen\":${sourcesBody.length}," +
+                        "\"sourcesHead\":\"${jsonEscape(sourcesBody.take(600))}\"" +
                         "}", ContentType.Application.Json)
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
