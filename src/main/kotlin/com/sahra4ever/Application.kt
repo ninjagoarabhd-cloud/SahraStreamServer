@@ -1172,7 +1172,13 @@ get("/api/debug-anslayer-stream") {
                     }.orEmpty()
                     val stages = mutableListOf<String>()
                     stages.add("id=$id epServers=${firstEp.size}")
-                    for ((sName, sUrl) in firstEp.take(4)) {
+                    stages.add("epKeys=" + Regex(""""([A-Za-z_]*(?:episode|Episode|number|num)[A-Za-z_]*)"\s*:""").findAll(detailsBody)
+                        .map { it.groupValues[1] }.distinct().take(15).joinToString("|"))
+                    stages.add("arrayKeys=" + Regex(""""([A-Za-z_]+)"\s*:\s*\[""").findAll(detailsBody)
+                        .map { it.groupValues[1] }.distinct().take(20).joinToString("|"))
+                    val idx = detailsBody.indexOf("episode_url")
+                    if (idx >= 0) stages.add("slice=" + detailsBody.substring(maxOf(0, idx - 300), minOf(detailsBody.length, idx + 400)).replace("\n", " "))
+                                       for ((sName, sUrl) in firstEp.take(4)) {
                         if (sName == "cdn" || sUrl.contains("vq.php") || sUrl.contains("v-qs.php")) {
                             val f = Regex("[?&]f=([^&]+)").find(sUrl)?.groupValues?.get(1)
                             val e = Regex("[?&]e=([^&]+)").find(sUrl)?.groupValues?.get(1)
