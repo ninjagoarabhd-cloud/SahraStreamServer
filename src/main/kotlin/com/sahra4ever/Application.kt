@@ -822,7 +822,7 @@ suspend fun resolveAnimeSlayer(query: String): Map<String, String>? {
     }.getOrNull().orEmpty()
     if (detailsBody.isBlank()) return null
 
-    val epPos = Regex(""""episode_number"\s*:\s*(\d+)""").findAll(detailsBody).map { it.range.first }.toList()
+    val epPos = Regex(""""episode_number"\s*:\s*"?(\d+)"?""").findAll(detailsBody).map { it.range.first }.toList()
     val serverPos = Regex(""""episode_server_name"\s*:\s*"([^"]*)"""").findAll(detailsBody).map { it.range.first to it.groupValues[1] }.toList()
     val urlPos = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(detailsBody).map {
         it.range.first to it.groupValues[1].replace("\\/", "/").replace("\\u0026", "&").replace("\\\\", "\\")
@@ -1160,7 +1160,7 @@ get("/api/debug-anslayer-stream") {
                             header("Accept", "application/json"); header("User-Agent", UA)
                         }.bodyAsText()
                     }.getOrNull().orEmpty()
-                    val epPos = Regex(""""episode_number"\s*:\s*(\d+)""").findAll(detailsBody).map { it.range.first }.toList()
+                    val epPos = Regex(""""episode_number"\s*:\s*"?(\d+)"?""").findAll(detailsBody).map { it.range.first }.toList()
                     val serverPos = Regex(""""episode_server_name"\s*:\s*"([^"]*)"""").findAll(detailsBody).map { it.range.first to it.groupValues[1] }.toList()
                     val urlPos = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(detailsBody).map {
                         it.range.first to it.groupValues[1].replace("\\/", "/").replace("\\u0026", "&").replace("\\\\", "\\")
