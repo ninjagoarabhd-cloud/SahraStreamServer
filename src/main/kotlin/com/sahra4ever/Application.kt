@@ -1385,7 +1385,94 @@ fun main() {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
+get("/api/debug-anslayer") {
+                val name = call.request.queryParameters["name"] ?: "Naruto"
+                val api = "https://anslayer.com/anime/public"
+                try {
+                    val jsonParam = URLEncoder.encode("{\"list_type\":\"anime_list\",\"anime_name\":\"$name\",\"limit\":30}", "UTF-8")
+                    val searchResp = runCatching {
+                        httpClient.get("$api/animes/get-published-animes?json=$jsonParam") {
+                            header("Client-Id", "android-app2")
+                            header("Client-Secret", "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd")
+                            header("Accept", "application/json")
+                            header("User-Agent", UA)
+                        }
+                    }.getOrNull()
+                    val searchStatus = searchResp?.status?.value ?: -1
+                    val searchBody = searchResp?.bodyAsText().orEmpty()
+                    val ids = Regex(""""anime_id"\s*:\s*(\d+)""").findAll(searchBody).map { it.groupValues[1] }.take(3).toList()
+                    val names = Regex(""""anime_name"\s*:\s*"([^"]*)"""").findAll(searchBody).map { it.groupValues[1] }.take(3).toList()
 
+                    var detailsStatus = -1; var detailsLen = 0
+                    var epUrls = listOf<String>(); var serverNames = listOf<String>()
+                    var nParam: String? = null
+                    if (ids.isNotEmpty()) {
+                        val dResp = runCatching {
+                            httpClient.get("$api/anime/get-anime-details?anime_id=${ids.first()}&fetch_episodes=Yes&more_info=Yes") {
+                                header("Client-Id", "android-app2")
+                                header("Client-Secret", "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd")
+                                header("Accept", "application/json")
+                                header("User-Agent", UA)
+                            }
+                        }.getOrNull()
+                        detailsStatus = dResp?.status?.value ?: -1
+                        val detailsBody = dResp?.bodyAsText().orEmpty()
+                        detailsLen = detailsBody.length
+                        epUrls = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(detailsBody).map { it.groupValues[1].replace("\\/", "/") }.take(6).toList()
+                        serverNames = Regex(""""episode_server_name"\s*:\s*"([^"]*)"""").findAll(detailsBody).map { it.groupValues[1] }.take(6).toList()
+                        val firstUrl = epUrls.firstOrNull()
+                        if (firstUrl != null) {
+                            nParam = Regex("[?&]n=([^&]+)").find(firstUrl)?.groupValues?.get(1)
+                            if (nParam == null) {
+                                val f = Regex("[?&]f=([^&]+)").find(firstUrl)?.groupValues?.get(1)
+                                val e = Regex("[?&]e=([^&]+)").find(firstUrl)?.groupValues?.get(1)
+                                if (f != null && e != null) nParam = f + "\\" + e.substringBefore("|")
+                            }
+                        }
+                    }
+
+                    var mirrorStatus = -1; var mirrorLen = 0; var mirrorUrl = ""; var mirrorHead = ""
+                    if (nParam != null) {
+                        for (u in listOf(
+                            "https://anslayer.com/la/public/api/f2?n=$nParam",
+                            "https://anslayer.com/la/public/api/f?n=$nParam",
+                            "https://a-reslayer.com/la/public/api/f?n=$nParam",
+                            "https://a-reslayer.com/la/public/api/f2?n=$nParam"
+                        )) {
+                            val r = runCatching { httpClient.get(u) { header("User-Agent", UA) } }.getOrNull() ?: continue
+                            val b = r.bodyAsText()
+                            mirrorStatus = r.status.value; mirrorUrl = u; mirrorLen = b.length; mirrorHead = b.take(400)
+                            if (b.isNotBlank() && b != "[]" && b != "null") break
+                        }
+                    }
+
+                    val seedResp = runCatching {
+                        httpClient.get("$api/google.php") {
+                            header("Client-Id", "android-app2")
+                            header("Client-Secret", "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd")
+                            header("User-Agent", UA)
+                        }
+                    }.getOrNull()
+                    val seedStatus = seedResp?.status?.value ?: -1
+                    val seedBody = seedResp?.bodyAsText().orEmpty()
+
+                    call.respondText("{" +
+                        "\"searchStatus\":$searchStatus,\"searchLen\":${searchBody.length}," +
+                        "\"ids\":[" + ids.joinToString(",") + "]," +
+                        "\"names\":[" + names.joinToString(",") { "\"${jsonEscape(it.take(50))}\"" } + "]," +
+                        "\"detailsStatus\":$detailsStatus,\"detailsLen\":$detailsLen," +
+                        "\"serverNames\":[" + serverNames.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"epUrls\":[" + epUrls.joinToString(",") { "\"${jsonEscape(it.take(140))}\"" } + "]," +
+                        "\"nParam\":" + (if (nParam != null) "\"${jsonEscape(nParam.take(80))}\"" else "null") + "," +
+                        "\"mirrorUrl\":\"${jsonEscape(mirrorUrl)}\",\"mirrorStatus\":$mirrorStatus,\"mirrorLen\":$mirrorLen," +
+                        "\"mirrorHead\":\"${jsonEscape(mirrorHead)}\"," +
+                        "\"seedStatus\":$seedStatus,\"seedLen\":${seedBody.length}," +
+                        "\"seedHead\":\"${jsonEscape(seedBody.take(60))}\"" +
+                        "}", ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+            }
             get("/api/debug-host") {
                 val url = call.request.queryParameters["url"]
                 if (url.isNullOrBlank()) { call.respondText("{\"error\":\"no url\"}", ContentType.Application.Json); return@get }
