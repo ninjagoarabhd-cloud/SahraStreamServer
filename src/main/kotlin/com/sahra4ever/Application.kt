@@ -1400,7 +1400,8 @@ get("/api/debug-anslayer") {
                     }.getOrNull()
                     val searchStatus = searchResp?.status?.value ?: -1
                     val searchBody = searchResp?.bodyAsText().orEmpty()
-                    val ids = Regex(""""anime_id"\s*:\s*(\d+)""").findAll(searchBody).map { it.groupValues[1] }.take(3).toList()
+                    val ids = Regex(""""anime_id"\s*:\s*"?(\d+)"?""").findAll(searchBody).map { it.groupValues[1] }.take(3).toList()
+                        .ifEmpty { Regex(""""id"\s*:\s*"?(\d+)"?""").findAll(searchBody).map { it.groupValues[1] }.take(3).toList() }
                     val names = Regex(""""anime_name"\s*:\s*"([^"]*)"""").findAll(searchBody).map { it.groupValues[1] }.take(3).toList()
 
                     var detailsStatus = -1; var detailsLen = 0
