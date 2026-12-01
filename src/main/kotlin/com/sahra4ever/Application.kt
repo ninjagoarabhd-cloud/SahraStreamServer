@@ -1739,4 +1739,206 @@ fun main() {
                         "\"rssUrl\":\"${jsonEscape(rssUrl)}\"," +
                         "\"items\":[$itemsJson]," +
                         "\"movieTitle\":\"${jsonEscape(movie.first.take(60))}\"," +
-                        "\"movieUrl\":\"${
+                        "\"movieUrl\":\"${jsonEscape(movie.second.take(150))}\"," +
+                        "\"movieHtmlLen\":${movieHtml.length}," +
+                        "\"iframeSrcs\":[" + iframeSrcs.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"dataIds\":[" + dataIds.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
+                        "\"dataWatch\":[" + dataWatch.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"dataSrc\":[" + dataSrc.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"links\":[" + links.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
+                        "\"mohix\":" + (if (mohix != null) "\"${jsonEscape(mohix.take(60))}\"" else "null") + "," +
+                        "\"mohixDecoded\":" + (if (mohixDecoded != null) "\"${jsonEscape(mohixDecoded.take(120))}\"" else "null") + "," +
+                        "\"ajaxTest\":$ajaxTest" +
+                        "}", ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+            }
+
+            get("/api/mycima") {
+                val name = call.request.queryParameters["name"] ?: "Spider man"
+                try {
+                    val r = resolveMyCima(name)
+                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"MYCIMA_NO_LINK\"}", ContentType.Application.Json); return@get }
+                    call.respondText("{\"success\":true,\"source\":\"mycima\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+            }
+
+            get("/api/anime4up") {
+                val name = call.request.queryParameters["name"] ?: "Naruto"
+                try {
+                    val r = resolveAnime4up(name)
+                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"ANIME4UP_NO_LINK\"}", ContentType.Application.Json); return@get }
+                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
+            }
+
+            get("/api/witanime") {
+                val name = call.request.queryParameters["name"] ?: "Naruto"
+                try {
+                    val r = resolveWitAnime(name)
+                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"WITANIME_NO_LINK\"}", ContentType.Application.Json); return@get }
+                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
+            }
+
+            get("/api/qisat") {
+                val name = call.request.queryParameters["name"] ?: "عثمان"
+                try {
+                    val r = resolveQisatTv(name)
+                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"QISAT_NO_LINK\"}", ContentType.Application.Json); return@get }
+                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
+            }
+
+            get("/api/anime") {
+                val name = call.request.queryParameters["name"] ?: "Naruto"
+                val r = try { resolveAnime4up(name) } catch (_: Exception) { null }
+                    ?: try { resolveWitAnime(name) } catch (_: Exception) { null }
+                if (r == null) { call.respondText("{\"success\":false,\"error\":\"ANIME_NO_LINK\"}", ContentType.Application.Json); return@get }
+                call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+            }
+
+            get("/api/turkish") {
+                val name = call.request.queryParameters["name"] ?: "عثمان"
+                try {
+                    val r = resolveQisatTv(name)
+                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"TURKISH_NO_LINK\"}", ContentType.Application.Json); return@get }
+                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
+            }
+
+            get("/api/debug-search") {
+                val name = call.request.queryParameters["name"] ?: "Inception"
+                try {
+                    val base = resolveFinalBase()
+                    val searchUrl = "$base/?s=" + name.trim().replace(" ", "+")
+                    val resp = httpClient.get(searchUrl) {
+                        header("User-Agent", UA)
+                        header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                        header("Referer", "$base/")
+                    }
+                    val html = resp.bodyAsText()
+                    val doc = Jsoup.parse(html, base)
+                    val allLinks = doc.select("a[href]").take(50).map { a ->
+                        val href = a.absUrl("href"); val txt = a.text().take(80); "$href | $txt"
+                    }
+                    val containsQuery = html.lowercase().contains(name.lowercase())
+                    val movieUrl = findMovieLink(doc, name, base)
+                    val json = "{" +
+                        "\"status\":${resp.status.value}," +
+                        "\"finalBase\":\"${jsonEscape(base)}\"," +
+                        "\"searchUrl\":\"${jsonEscape(searchUrl)}\"," +
+                        "\"htmlLen\":${html.length}," +
+                        "\"containsQuery\":$containsQuery," +
+                        "\"linksCount\":${allLinks.size}," +
+                        "\"sampleLinks\":[${allLinks.joinToString(",") { "\"${jsonEscape(it)}\"" }}]," +
+                        "\"foundMovie\":" + (if (movieUrl != null) "\"${jsonEscape(movieUrl)}\"" else "null") +
+                        "}"
+                    call.respondText(json, ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+            }
+
+            get("/api/watch") {
+                val name = call.request.queryParameters["name"] ?: "Inception"
+                val force = call.request.queryParameters["source"]
+                val cacheKey = if (force == null) name else "$name@$force"
+                val now = System.currentTimeMillis()
+                watchCache[cacheKey]?.let { (json, ts) ->
+                    if (now - ts < 600_000) { call.respondText(json, ContentType.Application.Json); return@get }
+                }
+
+                val arabJson: String? = if (force == "mycima") null else try {
+                    val base = resolveFinalBase()
+                    val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
+                    val movieUrl = Jsoup.parse(searchHtml, base).select("a[href]").firstOrNull { a ->
+                        val href = a.absUrl("href"); val txt = a.text()
+                        href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
+                            !href.contains("/category/") && !href.contains("/home") &&
+                            !href.contains("/page/") && !href.contains("/tag/") &&
+                            txt.contains(name, true)
+                    }?.absUrl("href")
+                    if (movieUrl == null) null else {
+                        val guess = movieUrl.trimEnd('/') + "/watch"
+                        var watchUrl = guess
+                        var watchDoc: Document? = try {
+                            val d = Jsoup.parse(fetchHtml(guess, movieUrl), guess)
+                            if (d.selectFirst("iframe#videoIframe") != null) d else null
+                        } catch (_: Exception) { null }
+                        if (watchDoc == null) {
+                            val movieHtml = fetchHtml(movieUrl, "$base/")
+                            watchUrl = Jsoup.parse(movieHtml, movieUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
+                            watchDoc = Jsoup.parse(fetchHtml(watchUrl, movieUrl), watchUrl)
+                        }
+                        val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
+                        if (playUrl == null) null else {
+                            val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
+                            "{\"success\":true,\"source\":\"arabseed\",\"kind\":\"play\",\"base\":\"" + jsonEscape(base) + "\",\"playUrl\":\"" + jsonEscape(playUrl) + "\",\"referer\":\"https://govid.live/\",\"altServers\":[" +
+                                altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
+                        }
+                    }
+                } catch (_: Exception) { null }
+
+                if (arabJson != null) {
+                    watchCache[cacheKey] = arabJson to now
+                    call.respondText(arabJson, ContentType.Application.Json); return@get
+                }
+
+                val myJson: String? = if (force == "arabseed") null else try {
+                    val r = resolveMyCima(name)
+                    if (r == null) null else
+                        "{\"success\":true,\"source\":\"mycima\",\"kind\":\"m3u8\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}"
+                } catch (_: Exception) { null }
+
+                if (myJson != null) {
+                    watchCache[cacheKey] = myJson to now
+                    call.respondText(myJson, ContentType.Application.Json); return@get
+                }
+
+                call.respondText("{\"success\":false,\"error\":\"ALL_SOURCES_FAILED\"}", ContentType.Application.Json)
+            }
+
+            get("/api/extract") {
+                val name = call.request.queryParameters["name"] ?: "Inception"
+                try {
+                    val base = resolveFinalBase()
+                    val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
+                    val movieUrl = findMovieLink(Jsoup.parse(searchHtml, base), name, base)
+                    if (movieUrl == null) { call.respondText("{\"step\":\"search\",\"error\":\"NO_MOVIE_LINK\",\"base\":\"$base\"}", ContentType.Application.Json); return@get }
+                    val movieHtml = fetchHtml(movieUrl, "$base/")
+                    val watchUrl = Jsoup.parse(movieHtml, movieUrl).selectFirst("a.watch__btn")?.absUrl("href")
+                        ?: (movieUrl.trimEnd('/') + "/watch")
+                    val watchHtml = fetchHtml(watchUrl, movieUrl)
+                    val watchDoc = Jsoup.parse(watchHtml, watchUrl)
+                    val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
+                    if (playUrl == null) { call.respondText("{\"step\":\"watch\",\"error\":\"NO_IFRAME\"}", ContentType.Application.Json); return@get }
+                    val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
+                    val playHtml = fetchHtml(playUrl, watchUrl)
+                    val eUrl = Jsoup.parse(playHtml, playUrl).select("iframe[src]").map { it.absUrl("src") }.firstOrNull { it.contains("/e/") }
+                    if (eUrl == null) { call.respondText("{\"step\":\"play\",\"error\":\"NO_E_IFRAME\"}", ContentType.Application.Json); return@get }
+                    val eHtml = fetchHtml(eUrl, playUrl)
+                    val hex = Regex("""const\s+Mohix\s*=\s*"([0-9a-fA-F]+)"""").find(eHtml)?.groupValues?.get(1)
+                    if (hex == null) { call.respondText("{\"step\":\"e\",\"error\":\"NO_HEX\"}", ContentType.Application.Json); return@get }
+                    val m3u8 = hexToUrl(hex)
+                    val testResp = httpClient.get(m3u8) { header("Referer", "https://govid.live/") }
+                    val testBody = testResp.bodyAsText()
+                    val isPlaylist = testBody.trimStart().startsWith("#EXTM3U")
+                    val json = "{" +
+                        "\"success\":true," +
+                        "\"base\":\"${jsonEscape(base)}\"," +
+                        "\"m3u8\":\"${jsonEscape(m3u8)}\"," +
+                        "\"altServers\":[${altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" }}]," +
+                        "\"m3u8Test\":{\"code\":${testResp.status.value},\"isPlaylist\":$isPlaylist,\"preview\":\"${jsonEscape(testBody.take(150))}\"}" +
+                        "}"
+                    call.respondText(json, ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+            }
+        }
+    }.start(wait = true)
+                                    }
