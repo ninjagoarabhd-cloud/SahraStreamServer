@@ -1419,7 +1419,12 @@ get("/api/debug-anslayer") {
                         detailsStatus = dResp?.status?.value ?: -1
                         val detailsBody = dResp?.bodyAsText().orEmpty()
                         detailsLen = detailsBody.length
-                        epUrls = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(detailsBody).map { it.groupValues[1].replace("\\/", "/") }.take(6).toList()
+                        epUrls = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(detailsBody).map {
+                            it.groupValues[1]
+                                .replace("\\/", "/")
+                                .replace("\\u0026", "&")
+                                .replace("\\\\", "\\")
+                        }.take(6).toList()
                         serverNames = Regex(""""episode_server_name"\s*:\s*"([^"]*)"""").findAll(detailsBody).map { it.groupValues[1] }.take(6).toList()
                         val firstUrl = epUrls.firstOrNull()
                         if (firstUrl != null) {
