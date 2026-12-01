@@ -3,6 +3,8 @@ package com.sahra4ever
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
 import io.ktor.client.plugins.DefaultRequest
+import io.ktor.client.plugins.cookies.AcceptAllCookiesStorage
+import io.ktor.client.plugins.cookies.HttpCookies
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import io.ktor.client.statement.request
@@ -44,6 +46,9 @@ private val MYCIMA_GATEWAYS = listOf(
     "https://mycima.house"
 )
 
+// ✅ مخزن كوكيز مشترك بين العميلين (جلسة Laravel تُحفظ وتُرسل تلقائياً)
+private val sharedCookieStorage = AcceptAllCookiesStorage()
+
 private val httpClient = HttpClient(OkHttp) {
     engine {
         config {
@@ -59,6 +64,27 @@ private val httpClient = HttpClient(OkHttp) {
         header(HttpHeaders.Accept, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
         header(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9,ar;q=0.8")
     }
+    install(HttpCookies) { storage = sharedCookieStorage }
+}
+
+// ✅ عميل بدون متابعة redirects (لالتقاط Location من gate) — يشارك نفس الكوكيز
+private val noRedirectHttpClient = HttpClient(OkHttp) {
+    engine {
+        config {
+            followRedirects(false)
+            followSslRedirects(false)
+            retryOnConnectionFailure(true)
+            connectTimeout(15, TimeUnit.SECONDS)
+            readTimeout(40, TimeUnit.SECONDS)
+            writeTimeout(20, TimeUnit.SECONDS)
+        }
+    }
+    install(DefaultRequest) {
+        header(HttpHeaders.UserAgent, UA)
+        header(HttpHeaders.Accept, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        header(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9,ar;q=0.8")
+    }
+    install(HttpCookies) { storage = sharedCookieStorage }
 }
 
 private fun jsonEscape(s: String): String {
@@ -659,7 +685,6 @@ private suspend fun resolveStaticHost(embedUrl: String, referer: String, sourceN
             resolveMixDrop(cleanUrl)?.let { return resultMap(sourceName, "video", it.first, it.second) }
     }
 
-    // ✅ Vdesk / Vidspeed / Anafast وأي مضيف غير معروف: packer ثم file: ثم أي m3u8/mp4 ثم iframe داخلي
     resolvePackerM3u8(cleanUrl)?.let { return resultMap(sourceName, "m3u8", it.first, it.second) }
     val pageHtml = runCatching { fetchHtml(cleanUrl, referer) }.getOrNull() ?: return null
     val unpacked = unpackPacker(pageHtml) ?: pageHtml
@@ -709,6 +734,7 @@ private fun extractWitAnimeTokens(jsonText: String, section: String): List<Strin
     return Regex(""""token"\s*:\s*"([^"]+)"""").findAll(block).map { it.groupValues[1] }.toList()
 }
 
+// ✅ سلسلة WitAnime كاملة على httpClient المزوّد بالكوكيز + محددات موسعة + Retry عند 419
 private suspend fun resolveWitAnimeBlocking(query: String): Map<String, String>? {
     val mainUrl = resolveWitAnimeBase()
     val targetUrl = if (query.startsWith("http")) query else {
@@ -716,10 +742,13 @@ private suspend fun resolveWitAnimeBlocking(query: String): Map<String, String>?
         val searchDoc = Jsoup.parse(searchHtml, mainUrl)
         val candidates = searchDoc.select("a[href*='/anime/']").mapNotNull { el ->
             val href = absUrl(mainUrl, el.attr("href"))
-            if (!href.contains("/anime/")) return@mapNotNull null
+            if (!href.contains("/anime/") || href.contains("/anime-type/")) return@mapNotNull null
             val title = el.selectFirst("img")?.attr("alt")?.trim()?.ifEmpty { null }
-                ?: el.selectFirst("h1, h2, h3")?.text()?.trim()?.ifEmpty { null }
+                ?: el.attr("title").trim().ifEmpty { null }
+                ?: el.selectFirst("h1, h2, h3, .title, span")?.text()?.trim()?.ifEmpty { null }
+                ?: el.text().trim().ifEmpty { null }
                 ?: return@mapNotNull null
+            if (title.length < 2) return@mapNotNull null
             title to href
         }.distinctBy { it.second }
         pickBestMatchUrl(query, candidates) ?: return null
@@ -733,35 +762,51 @@ private suspend fun resolveWitAnimeBlocking(query: String): Map<String, String>?
         }?.let { absUrl(mainUrl, it.attr("href")) } ?: return null
     }
 
-    val client = buildStatelessCookieOkHttp(true)
-    val gateClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
-    val epHtml = client.newCall(Request.Builder().url(episodeUrl).get().build()).execute().use { it.body?.string().orEmpty() }
-    val csrf = Jsoup.parse(epHtml, episodeUrl).selectFirst("meta[name=csrf-token]")?.attr("content").orEmpty()
+    // ✅ نفس العميل (كوكيز مشتركة) → جلسة Laravel محفوظة
+    val epHtml = fetchHtml(episodeUrl, mainUrl)
+    var csrf = Jsoup.parse(epHtml, episodeUrl).selectFirst("meta[name=csrf-token]")?.attr("content").orEmpty()
 
-    val sourcesReq = Request.Builder().url("${episodeUrl.trimEnd('/')}/sources")
-        .post("".toRequestBody(null))
-        .header("X-CSRF-TOKEN", csrf).header("X-Requested-With", "XMLHttpRequest")
-        .header("Accept", "application/json").header("Referer", episodeUrl).build()
-    val jsonText = client.newCall(sourcesReq).execute().use { it.body?.string().orEmpty() }
+    var jsonText = runCatching {
+        httpClient.post("${episodeUrl.trimEnd('/')}/sources") {
+            header("Referer", episodeUrl)
+            header("X-CSRF-TOKEN", csrf)
+            header("X-Requested-With", "XMLHttpRequest")
+            header("Accept", "application/json")
+        }.bodyAsText()
+    }.getOrNull().orEmpty()
+
+    // ✅ إعادة محاولة عند CSRF token mismatch (جلسة/توكن جديد)
+    if (jsonText.contains("CSRF token mismatch")) {
+        val epHtml2 = fetchHtml(episodeUrl, mainUrl)
+        csrf = Jsoup.parse(epHtml2, episodeUrl).selectFirst("meta[name=csrf-token]")?.attr("content").orEmpty()
+        jsonText = runCatching {
+            httpClient.post("${episodeUrl.trimEnd('/')}/sources") {
+                header("Referer", episodeUrl)
+                header("X-CSRF-TOKEN", csrf)
+                header("X-Requested-With", "XMLHttpRequest")
+                header("Accept", "application/json")
+            }.bodyAsText()
+        }.getOrNull().orEmpty()
+    }
     if (jsonText.isBlank()) return null
 
     for (token in extractWitAnimeTokens(jsonText, "players")) {
         runCatching {
-            client.newCall(Request.Builder().url("$mainUrl/watch/stream-source/$token")
-                .post("".toRequestBody(null)).header("X-CSRF-TOKEN", csrf)
-                .header("X-Requested-With", "XMLHttpRequest").header("Accept", "application/json")
-                .header("Referer", episodeUrl).build()).execute().close()
-            gateClient.newCall(Request.Builder().url("$mainUrl/watch/stream-gate/$token")
-                .get().header("Referer", "").build()).execute().use { gateRes ->
-                val loc = gateRes.header("Location")
-                if (!loc.isNullOrBlank()) {
-                    resolveStaticHost(absUrl(mainUrl, loc), episodeUrl, "witanime")?.let { return it }
-                } else {
-                    val body = gateRes.body?.string().orEmpty()
-                    if (body.contains("iframe")) {
-                        for (ifr in Jsoup.parse(body, mainUrl).select("iframe[src]")) {
-                            resolveStaticHost(absUrl(mainUrl, ifr.attr("src")), episodeUrl, "witanime")?.let { return it }
-                        }
+            httpClient.post("$mainUrl/watch/stream-source/$token") {
+                header("Referer", episodeUrl)
+                header("X-CSRF-TOKEN", csrf)
+                header("X-Requested-With", "XMLHttpRequest")
+                header("Accept", "application/json")
+            }
+            val gateRes = noRedirectHttpClient.get("$mainUrl/watch/stream-gate/$token") { header("Referer", "") }
+            val loc = gateRes.headers["Location"]
+            if (!loc.isNullOrBlank()) {
+                resolveStaticHost(absUrl(mainUrl, loc), episodeUrl, "witanime")?.let { return it }
+            } else {
+                val body = gateRes.bodyAsText()
+                if (body.contains("iframe")) {
+                    for (ifr in Jsoup.parse(body, mainUrl).select("iframe[src]")) {
+                        resolveStaticHost(absUrl(mainUrl, ifr.attr("src")), episodeUrl, "witanime")?.let { return it }
                     }
                 }
             }
@@ -769,15 +814,15 @@ private suspend fun resolveWitAnimeBlocking(query: String): Map<String, String>?
     }
     for (token in extractWitAnimeTokens(jsonText, "downloads")) {
         runCatching {
-            client.newCall(Request.Builder().url("$mainUrl/watch/download-source/$token")
-                .post("".toRequestBody(null)).header("X-CSRF-TOKEN", csrf)
-                .header("X-Requested-With", "XMLHttpRequest").header("Accept", "application/json")
-                .header("Referer", episodeUrl).build()).execute().close()
-            gateClient.newCall(Request.Builder().url("$mainUrl/watch/download-gate/$token")
-                .get().header("Referer", "").build()).execute().use { dlRes ->
-                val loc = dlRes.header("Location")
-                if (!loc.isNullOrBlank()) resolveStaticHost(absUrl(mainUrl, loc), episodeUrl, "witanime")?.let { return it }
+            httpClient.post("$mainUrl/watch/download-source/$token") {
+                header("Referer", episodeUrl)
+                header("X-CSRF-TOKEN", csrf)
+                header("X-Requested-With", "XMLHttpRequest")
+                header("Accept", "application/json")
             }
+            val dlRes = noRedirectHttpClient.get("$mainUrl/watch/download-gate/$token") { header("Referer", "") }
+            val loc = dlRes.headers["Location"]
+            if (!loc.isNullOrBlank()) resolveStaticHost(absUrl(mainUrl, loc), episodeUrl, "witanime")?.let { return it }
         }
     }
     return null
@@ -858,7 +903,6 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
         runCatching { doc = Jsoup.parse(fetchHtml(fixed, targetUrl), fixed); targetUrl = fixed }
     }
 
-    // ✅ التقاط روابط الحلقات بأي نمط: /watch/episodes/ أو /watch/{سلج-فيه-الحلقة}
     val epAnchors = doc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/'], a[href*='/watch/']").filter { a ->
         val h = absUrl(mainUrl, a.attr("href"))
         if (h == targetUrl || h.contains("/tvshows/") || h.contains("/series/") || h.contains("/movies/")) false
@@ -886,7 +930,6 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
             ?: targetUrl
     } else targetUrl
 
-    // ✅ تنقيب صفحة الحلقة + صفحة /see/ (أزرار Vdesk/Cdnplus/Vidspeed/Anafast موجودة هناك)
     val epHtmlRaw = runCatching { fetchHtml(episodeUrl, targetUrl) }.getOrNull().orEmpty()
     val epDoc = Jsoup.parse(epHtmlRaw, episodeUrl)
     val seeUrl = if (episodeUrl.endsWith("/see/")) episodeUrl else episodeUrl.trimEnd('/') + "/see/"
@@ -919,7 +962,6 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
         for (c in cands.distinct()) {
             resolveStaticHost(c, pgUrl, "qisat")?.let { return it }
         }
-        // ✅ مستوى ثانٍ: افتح صفحات الـ embed المجمّعة وانقّب iframes الداخلية (Vdesk/Vidspeed/Anafast)
         for (c in cands.distinct().take(8)) {
             runCatching {
                 val html = fetchHtml(c, pgUrl)
@@ -939,7 +981,6 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
         }
     }
 
-    // ✅ Fallback: /embed/ الكلاسيكي من JSON-LD
     val embedUrlFallback = Regex(""""embedUrl"\s*:\s*"([^"]+)"""").find(epHtmlRaw)?.groupValues?.get(1)
         ?: (episodeUrl.trimEnd('/') + "/embed/")
     runCatching {
@@ -962,7 +1003,6 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String): Map<Stri
         }
     }
 
-    // ✅ جمع عام من صفحة الحلقة
     val mainHost = mainUrl.substringAfter("://").substringBefore("/")
     val embeds = mutableListOf<String>()
     epDoc.select("iframe[src]").forEach { f ->
@@ -1155,7 +1195,8 @@ fun main() {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
-get("/api/debug-anime4up") {
+
+            get("/api/debug-anime4up") {
                 val name = call.request.queryParameters["name"] ?: "Naruto"
                 try {
                     val alive = mutableListOf<String>()
@@ -1198,7 +1239,7 @@ get("/api/debug-anime4up") {
                     val probeIframes = Jsoup.parse(probeHtml, firstServer ?: epUrl).select("iframe[src]").map { it.absUrl("src") }.take(6)
                     val probeM3u8 = Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(probeHtml)?.value
                         ?: Regex("""file\s*:\s*["']([^"']+)["']""").find(probeHtml)?.groupValues?.get(1)
-                   val bundleSrc = epDoc.selectFirst("script[src*='/themes/']")?.absUrl("src")
+                    val bundleSrc = epDoc.selectFirst("script[src*='/themes/']")?.absUrl("src")
                     val bundleHints = mutableListOf<String>()
                     if (bundleSrc != null) {
                         val bHtml = runCatching { fetchHtml(bundleSrc, epUrl) }.getOrNull().orEmpty()
@@ -1259,12 +1300,12 @@ get("/api/debug-anime4up") {
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
-}
-  get("/api/debug-witanime") {
+            }
+
+            get("/api/debug-witanime") {
                 val name = call.request.queryParameters["name"] ?: "Naruto"
                 val base = "https://witanime.site"
                 try {
-                    // (1) بحث ووردبريس القديم
                     val searchUrl = "$base/?search_param=animes&s=${urlEncode(name)}"
                     val searchHtml = runCatching { fetchHtml(searchUrl, base) }.getOrNull().orEmpty()
                     val sDoc = Jsoup.parse(searchHtml, base)
@@ -1276,7 +1317,6 @@ get("/api/debug-anime4up") {
                         title to href
                     }.take(6)
                     val animeLinks = sDoc.select("a[href*='/anime/']").map { absUrl(base, it.attr("href")) }.distinct().take(6)
-                    // مقارنة: طريقة /browse الجديدة
                     val browseHtml = runCatching { fetchHtml("$base/browse?search=${urlEncode(name)}", base) }.getOrNull().orEmpty()
                     val browseAnimeCount = Jsoup.parse(browseHtml, base).select("a[href*='/anime/']").size
                     val target = cardLinks.firstOrNull()?.second ?: animeLinks.firstOrNull()
@@ -1284,7 +1324,6 @@ get("/api/debug-anime4up") {
                         call.respondText("{\"error\":\"NO_TARGET\",\"searchUrl\":\"${jsonEscape(searchUrl)}\",\"searchLen\":${searchHtml.length},\"cardsCount\":${cards.size},\"browseLen\":${browseHtml.length},\"browseAnimeCount\":$browseAnimeCount,\"animeLinks\":[" + animeLinks.joinToString(",") { "\"${jsonEscape(it.take(110))}\"" } + "]}", ContentType.Application.Json)
                         return@get
                     }
-                    // (2) صفحة الأنمي: حلقات بالقالب القديم أو الجديد
                     val tDoc = Jsoup.parse(runCatching { fetchHtml(target, base) }.getOrNull().orEmpty(), target)
                     val epOld = tDoc.select("div.episodes-card-title h3 a, div.ehover6 > div.episodes-card-title > h3 a").map { absUrl(base, it.attr("href")) }.distinct()
                     val epWatch = tDoc.select("a[href*='/watch/']").map { absUrl(base, it.attr("href")) }.distinct()
@@ -1294,7 +1333,6 @@ get("/api/debug-anime4up") {
                         call.respondText("{\"error\":\"NO_EPISODE\",\"target\":\"${jsonEscape(target)}\",\"searchLen\":${searchHtml.length},\"cardsCount\":${cards.size},\"epOldCount\":${epOld.size},\"epWatchCount\":${epWatch.size},\"epAnyCount\":${epAny.size}}", ContentType.Application.Json)
                         return@get
                     }
-                    // (3)+(4) صفحة الحلقة: data-url Base64 أم CSRF؟
                     val epHtml = runCatching { fetchHtml(epUrl, target) }.getOrNull().orEmpty()
                     val epDoc = Jsoup.parse(epHtml, epUrl)
                     val csrf = epDoc.selectFirst("meta[name=csrf-token]")?.attr("content")?.trim()?.ifBlank { null }
@@ -1346,8 +1384,9 @@ get("/api/debug-anime4up") {
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
-            }          
-                                               get("/api/debug-host") {
+            }
+
+            get("/api/debug-host") {
                 val url = call.request.queryParameters["url"]
                 if (url.isNullOrBlank()) { call.respondText("{\"error\":\"no url\"}", ContentType.Application.Json); return@get }
                 try {
@@ -1700,206 +1739,4 @@ get("/api/debug-anime4up") {
                         "\"rssUrl\":\"${jsonEscape(rssUrl)}\"," +
                         "\"items\":[$itemsJson]," +
                         "\"movieTitle\":\"${jsonEscape(movie.first.take(60))}\"," +
-                        "\"movieUrl\":\"${jsonEscape(movie.second.take(150))}\"," +
-                        "\"movieHtmlLen\":${movieHtml.length}," +
-                        "\"iframeSrcs\":[" + iframeSrcs.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
-                        "\"dataIds\":[" + dataIds.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]," +
-                        "\"dataWatch\":[" + dataWatch.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
-                        "\"dataSrc\":[" + dataSrc.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
-                        "\"links\":[" + links.joinToString(",") { "\"${jsonEscape(it.take(120))}\"" } + "]," +
-                        "\"mohix\":" + (if (mohix != null) "\"${jsonEscape(mohix.take(60))}\"" else "null") + "," +
-                        "\"mohixDecoded\":" + (if (mohixDecoded != null) "\"${jsonEscape(mohixDecoded.take(120))}\"" else "null") + "," +
-                        "\"ajaxTest\":$ajaxTest" +
-                        "}", ContentType.Application.Json)
-                } catch (e: Exception) {
-                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
-                }
-            }
-
-            get("/api/mycima") {
-                val name = call.request.queryParameters["name"] ?: "Spider man"
-                try {
-                    val r = resolveMyCima(name)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"MYCIMA_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"mycima\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
-                } catch (e: Exception) {
-                    call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
-                }
-            }
-
-            get("/api/anime4up") {
-                val name = call.request.queryParameters["name"] ?: "Naruto"
-                try {
-                    val r = resolveAnime4up(name)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"ANIME4UP_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
-                } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
-            }
-
-            get("/api/witanime") {
-                val name = call.request.queryParameters["name"] ?: "Naruto"
-                try {
-                    val r = resolveWitAnime(name)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"WITANIME_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
-                } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
-            }
-
-            get("/api/qisat") {
-                val name = call.request.queryParameters["name"] ?: "عثمان"
-                try {
-                    val r = resolveQisatTv(name)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"QISAT_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
-                } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
-            }
-
-            get("/api/anime") {
-                val name = call.request.queryParameters["name"] ?: "Naruto"
-                val r = try { resolveAnime4up(name) } catch (_: Exception) { null }
-                    ?: try { resolveWitAnime(name) } catch (_: Exception) { null }
-                if (r == null) { call.respondText("{\"success\":false,\"error\":\"ANIME_NO_LINK\"}", ContentType.Application.Json); return@get }
-                call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
-            }
-
-            get("/api/turkish") {
-                val name = call.request.queryParameters["name"] ?: "عثمان"
-                try {
-                    val r = resolveQisatTv(name)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"TURKISH_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
-                } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
-            }
-
-            get("/api/debug-search") {
-                val name = call.request.queryParameters["name"] ?: "Inception"
-                try {
-                    val base = resolveFinalBase()
-                    val searchUrl = "$base/?s=" + name.trim().replace(" ", "+")
-                    val resp = httpClient.get(searchUrl) {
-                        header("User-Agent", UA)
-                        header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                        header("Referer", "$base/")
-                    }
-                    val html = resp.bodyAsText()
-                    val doc = Jsoup.parse(html, base)
-                    val allLinks = doc.select("a[href]").take(50).map { a ->
-                        val href = a.absUrl("href"); val txt = a.text().take(80); "$href | $txt"
-                    }
-                    val containsQuery = html.lowercase().contains(name.lowercase())
-                    val movieUrl = findMovieLink(doc, name, base)
-                    val json = "{" +
-                        "\"status\":${resp.status.value}," +
-                        "\"finalBase\":\"${jsonEscape(base)}\"," +
-                        "\"searchUrl\":\"${jsonEscape(searchUrl)}\"," +
-                        "\"htmlLen\":${html.length}," +
-                        "\"containsQuery\":$containsQuery," +
-                        "\"linksCount\":${allLinks.size}," +
-                        "\"sampleLinks\":[${allLinks.joinToString(",") { "\"${jsonEscape(it)}\"" }}]," +
-                        "\"foundMovie\":" + (if (movieUrl != null) "\"${jsonEscape(movieUrl)}\"" else "null") +
-                        "}"
-                    call.respondText(json, ContentType.Application.Json)
-                } catch (e: Exception) {
-                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
-                }
-            }
-
-            get("/api/watch") {
-                val name = call.request.queryParameters["name"] ?: "Inception"
-                val force = call.request.queryParameters["source"]
-                val cacheKey = if (force == null) name else "$name@$force"
-                val now = System.currentTimeMillis()
-                watchCache[cacheKey]?.let { (json, ts) ->
-                    if (now - ts < 600_000) { call.respondText(json, ContentType.Application.Json); return@get }
-                }
-
-                val arabJson: String? = if (force == "mycima") null else try {
-                    val base = resolveFinalBase()
-                    val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
-                    val movieUrl = Jsoup.parse(searchHtml, base).select("a[href]").firstOrNull { a ->
-                        val href = a.absUrl("href"); val txt = a.text()
-                        href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
-                            !href.contains("/category/") && !href.contains("/home") &&
-                            !href.contains("/page/") && !href.contains("/tag/") &&
-                            txt.contains(name, true)
-                    }?.absUrl("href")
-                    if (movieUrl == null) null else {
-                        val guess = movieUrl.trimEnd('/') + "/watch"
-                        var watchUrl = guess
-                        var watchDoc: Document? = try {
-                            val d = Jsoup.parse(fetchHtml(guess, movieUrl), guess)
-                            if (d.selectFirst("iframe#videoIframe") != null) d else null
-                        } catch (_: Exception) { null }
-                        if (watchDoc == null) {
-                            val movieHtml = fetchHtml(movieUrl, "$base/")
-                            watchUrl = Jsoup.parse(movieHtml, movieUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
-                            watchDoc = Jsoup.parse(fetchHtml(watchUrl, movieUrl), watchUrl)
-                        }
-                        val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
-                        if (playUrl == null) null else {
-                            val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
-                            "{\"success\":true,\"source\":\"arabseed\",\"kind\":\"play\",\"base\":\"" + jsonEscape(base) + "\",\"playUrl\":\"" + jsonEscape(playUrl) + "\",\"referer\":\"https://govid.live/\",\"altServers\":[" +
-                                altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
-                        }
-                    }
-                } catch (_: Exception) { null }
-
-                if (arabJson != null) {
-                    watchCache[cacheKey] = arabJson to now
-                    call.respondText(arabJson, ContentType.Application.Json); return@get
-                }
-
-                val myJson: String? = if (force == "arabseed") null else try {
-                    val r = resolveMyCima(name)
-                    if (r == null) null else
-                        "{\"success\":true,\"source\":\"mycima\",\"kind\":\"m3u8\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}"
-                } catch (_: Exception) { null }
-
-                if (myJson != null) {
-                    watchCache[cacheKey] = myJson to now
-                    call.respondText(myJson, ContentType.Application.Json); return@get
-                }
-
-                call.respondText("{\"success\":false,\"error\":\"ALL_SOURCES_FAILED\"}", ContentType.Application.Json)
-            }
-
-            get("/api/extract") {
-                val name = call.request.queryParameters["name"] ?: "Inception"
-                try {
-                    val base = resolveFinalBase()
-                    val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
-                    val movieUrl = findMovieLink(Jsoup.parse(searchHtml, base), name, base)
-                    if (movieUrl == null) { call.respondText("{\"step\":\"search\",\"error\":\"NO_MOVIE_LINK\",\"base\":\"$base\"}", ContentType.Application.Json); return@get }
-                    val movieHtml = fetchHtml(movieUrl, "$base/")
-                    val watchUrl = Jsoup.parse(movieHtml, movieUrl).selectFirst("a.watch__btn")?.absUrl("href")
-                        ?: (movieUrl.trimEnd('/') + "/watch")
-                    val watchHtml = fetchHtml(watchUrl, movieUrl)
-                    val watchDoc = Jsoup.parse(watchHtml, watchUrl)
-                    val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
-                    if (playUrl == null) { call.respondText("{\"step\":\"watch\",\"error\":\"NO_IFRAME\"}", ContentType.Application.Json); return@get }
-                    val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
-                    val playHtml = fetchHtml(playUrl, watchUrl)
-                    val eUrl = Jsoup.parse(playHtml, playUrl).select("iframe[src]").map { it.absUrl("src") }.firstOrNull { it.contains("/e/") }
-                    if (eUrl == null) { call.respondText("{\"step\":\"play\",\"error\":\"NO_E_IFRAME\"}", ContentType.Application.Json); return@get }
-                    val eHtml = fetchHtml(eUrl, playUrl)
-                    val hex = Regex("""const\s+Mohix\s*=\s*"([0-9a-fA-F]+)"""").find(eHtml)?.groupValues?.get(1)
-                    if (hex == null) { call.respondText("{\"step\":\"e\",\"error\":\"NO_HEX\"}", ContentType.Application.Json); return@get }
-                    val m3u8 = hexToUrl(hex)
-                    val testResp = httpClient.get(m3u8) { header("Referer", "https://govid.live/") }
-                    val testBody = testResp.bodyAsText()
-                    val isPlaylist = testBody.trimStart().startsWith("#EXTM3U")
-                    val json = "{" +
-                        "\"success\":true," +
-                        "\"base\":\"${jsonEscape(base)}\"," +
-                        "\"m3u8\":\"${jsonEscape(m3u8)}\"," +
-                        "\"altServers\":[${altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" }}]," +
-                        "\"m3u8Test\":{\"code\":${testResp.status.value},\"isPlaylist\":$isPlaylist,\"preview\":\"${jsonEscape(testBody.take(150))}\"}" +
-                        "}"
-                    call.respondText(json, ContentType.Application.Json)
-                } catch (e: Exception) {
-                    call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
-                }
-            }
-        }
-    }.start(wait = true)
-}
+                        "\"movieUrl\":\"${
