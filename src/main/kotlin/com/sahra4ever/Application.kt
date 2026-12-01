@@ -1140,7 +1140,96 @@ fun main() {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
-
+get("/api/debug-anslayer-stream") {
+                val name = call.request.queryParameters["name"] ?: "Boruto"
+                val api = "https://anslayer.com/anime/public"
+                val cid = "android-app2"; val csec = "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd"
+                try {
+                    val jsonParam = URLEncoder.encode("{\"list_type\":\"anime_list\",\"anime_name\":\"$name\",\"limit\":30}", "UTF-8")
+                    val searchBody = runCatching {
+                        httpClient.get("$api/animes/get-published-animes?json=$jsonParam") {
+                            header("Client-Id", cid); header("Client-Secret", csec)
+                            header("Accept", "application/json"); header("User-Agent", UA)
+                        }.bodyAsText()
+                    }.getOrNull().orEmpty()
+                    val id = Regex(""""anime_id"\s*:\s*"?(\d+)"?""").find(searchBody)?.groupValues?.get(1)
+                    if (id == null) { call.respondText("{\"error\":\"NO_ID\",\"searchLen\":${searchBody.length}}", ContentType.Application.Json); return@get }
+                    val detailsBody = runCatching {
+                        httpClient.get("$api/anime/get-anime-details?anime_id=$id&fetch_episodes=Yes&more_info=Yes") {
+                            header("Client-Id", cid); header("Client-Secret", csec)
+                            header("Accept", "application/json"); header("User-Agent", UA)
+                        }.bodyAsText()
+                    }.getOrNull().orEmpty()
+                    val epPos = Regex(""""episode_number"\s*:\s*(\d+)""").findAll(detailsBody).map { it.range.first }.toList()
+                    val serverPos = Regex(""""episode_server_name"\s*:\s*"([^"]*)"""").findAll(detailsBody).map { it.range.first to it.groupValues[1] }.toList()
+                    val urlPos = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(detailsBody).map {
+                        it.range.first to it.groupValues[1].replace("\\/", "/").replace("\\u0026", "&").replace("\\\\", "\\")
+                    }.toList()
+                    val servers = serverPos.zip(urlPos).map { (sp, up) -> sp.first to (sp.second to up.second) }
+                    val firstEp = epPos.firstOrNull()?.let { pos ->
+                        val end = if (epPos.size > 1) epPos[1] else detailsBody.length
+                        servers.filter { it.first in pos until end }.map { it.second }
+                    }.orEmpty()
+                    val stages = mutableListOf<String>()
+                    stages.add("id=$id epServers=${firstEp.size}")
+                    for ((sName, sUrl) in firstEp.take(4)) {
+                        if (sName == "cdn" || sUrl.contains("vq.php") || sUrl.contains("v-qs.php")) {
+                            val f = Regex("[?&]f=([^&]+)").find(sUrl)?.groupValues?.get(1)
+                            val e = Regex("[?&]e=([^&]+)").find(sUrl)?.groupValues?.get(1)
+                            val seed = runCatching {
+                                httpClient.get("$api/google.php") { header("Client-Id", cid); header("Client-Secret", csec); header("User-Agent", UA) }.bodyAsText().trim()
+                            }.getOrNull().orEmpty()
+                            stages.add("A: f=${f?.take(30)} e=${e?.take(20)} seedLen=${seed.length} seed=${seed.take(20)}")
+                            if (f != null && e != null && seed.isNotBlank()) {
+                                val b64 = runCatching { ansEncryptToken(seed) }.getOrNull()
+                                stages.add("A: encrypt=${if (b64 != null) "ok len=${b64.length}" else "FAIL"}")
+                                if (b64 != null) {
+                                    val inf = "{\"a\":\"$b64\",\"b\":\"$seed\"}"
+                                    val resp = runCatching {
+                                        httpClient.post("$api/v-qs.php") {
+                                            header("Client-Id", cid); header("Client-Secret", csec); header("User-Agent", UA)
+                                            header("Content-Type", "application/x-www-form-urlencoded")
+                                            setBody("f=" + urlEncode(f) + "&e=" + urlEncode(e) + "&inf=" + urlEncode(inf))
+                                        }
+                                    }.getOrNull()
+                                    val body = resp?.bodyAsText().orEmpty()
+                                    stages.add("A: vqs status=${resp?.status?.value} len=${body.length} head=${body.take(100).replace("\n", " ")}")
+                                    val dec = runCatching { ansDecryptStreams(body) }
+                                    stages.add("A: decrypt=${dec.getOrNull()?.size ?: ("FAIL " + (dec.exceptionOrNull()?.message ?: ""))} first=${dec.getOrNull()?.firstOrNull()?.take(120)}")
+                                }
+                            }
+                        } else {
+                            val n = Regex("[?&]n=([^&]+)").find(sUrl)?.groupValues?.get(1)
+                            stages.add("B: n=${n?.take(40)}")
+                            if (n != null) {
+                                for (mu in listOf(
+                                    "https://anslayer.com/la/public/api/f2?n=$n",
+                                    "https://anslayer.com/la/public/api/f?n=$n",
+                                    "https://a-reslayer.com/la/public/api/f?n=$n",
+                                    "https://a-reslayer.com/la/public/api/f2?n=$n"
+                                )) {
+                                    val arr = runCatching { httpClient.get(mu) { header("User-Agent", UA) }.bodyAsText() }.getOrNull().orEmpty()
+                                    if (arr.isBlank() || arr == "[]") continue
+                                    val urls = Regex(""""(https?://[^"]+)"""").findAll(arr).map { it.groupValues[1].replace("\\/", "/") }.take(4).toList()
+                                    for (u in urls) {
+                                        val host = runCatching { URI(u).host }.getOrNull() ?: "?"
+                                        val page = runCatching { fetchHtml(u, mu) }.getOrNull()
+                                        val m3u8 = page?.let {
+                                            Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").find(it)?.value
+                                                ?: Regex("""file\s*:\s*["']([^"']+)["']""").find(it)?.groupValues?.get(1)
+                                        }
+                                        stages.add("B: $host len=${page?.length ?: -1} m3u8=${m3u8?.take(90) ?: "null"}")
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    call.respondText("{\"stages\":[" + stages.joinToString(",") { "\"${jsonEscape(it.take(220))}\"" } + "]}", ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+                                                     }
             get("/api/test-mycima") {
                 val results = mutableListOf<String>()
                 for (g in MYCIMA_GATEWAYS) {
