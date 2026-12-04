@@ -1620,7 +1620,7 @@ get("/api/debug-arabseed-eps") {
                 }
             }
 
-            get("/api/watch") {
+                        get("/api/watch") {
                 val name = call.request.queryParameters["name"] ?: "Inception"
                 val force = call.request.queryParameters["source"]
                 val ep = call.request.queryParameters["episode"]?.toIntOrNull()
@@ -1641,16 +1641,14 @@ get("/api/debug-arabseed-eps") {
                             !href.contains("/page/") && !href.contains("/tag/") &&
                             txt.contains(name, true))) null else txt to href
                     }
+                    val seasonWords = listOf("", "الاول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع", "العاشر")
+                    val seasonWord = seasonWords.getOrNull(season ?: 0).orEmpty()
                     var movieUrl: String? = null
                     if (ep != null) {
-                        val seasonWords = listOf("", "الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع", "العاشر")
-                        val seasonWord = seasonWords.getOrNull(season ?: 0).orEmpty()
                         movieUrl = allCands.firstOrNull { (_, h) ->
                             val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                                .replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
                             hd.contains("الحلقة-$ep") && (seasonWord.isEmpty() || hd.contains(seasonWord))
-                        }?.second ?: allCands.firstOrNull { (_, h) ->
-                            val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
-                            hd.contains("الحلقة-$ep")
                         }?.second
                     }
                     if (movieUrl == null) {
@@ -1664,15 +1662,62 @@ get("/api/debug-arabseed-eps") {
                     val current = movieUrl
                     if (current != null && ep != null) {
                         runCatching {
-                            val sDoc = Jsoup.parse(fetchHtml(current, "$base/"), current)
-                            val epLink = sDoc.select("a[href]").map { a ->
-                                val href = a.absUrl("href"); val txt = a.text()
-                                val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
-                                val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\\s]*(\\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
-                                    ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\\s]*(\\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
-                                num to href
-                            }.firstOrNull { it.first == ep && it.second != current }?.second
-                            if (epLink != null) movieUrl = epLink
+                            val epHtml = fetchHtml(current, "$base/")
+                            val sDoc = Jsoup.parse(epHtml, current)
+                            val seasonEls = sDoc.select("li.season-item[data-season]")
+                            var foundByAjax = false
+                            if (seasonEls.isNotEmpty()) {
+                                val seasonId = if (season != null) {
+                                    seasonEls.firstOrNull { el ->
+                                        val t = el.text().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+                                        (seasonWord.isNotEmpty() && t.contains(seasonWord)) ||
+                                            Regex("""\b$season\b""").containsMatchIn(t)
+                                    }?.attr("data-season")
+                                } else {
+                                    (sDoc.selectFirst("li.season-item.selected[data-season]") ?: seasonEls.firstOrNull())?.attr("data-season")
+                                }
+                                val ajaxAction = Regex("""action=([A-Za-z0-9_-]+)&season=""").find(epHtml)?.groupValues?.get(1)
+                                    ?: Regex("""action["']?\s*[:=]\s*["']([A-Za-z0-9_-]*episodes[A-Za-z0-9_-]*)["']""", RegexOption.IGNORE_CASE)
+                                        .find(epHtml)?.groupValues?.get(1)
+                                if (!seasonId.isNullOrBlank() && !ajaxAction.isNullOrBlank()) {
+                                    for (page in 1..15) {
+                                        val ajaxBody = runCatching {
+                                            httpClient.post("$base/wp-admin/admin-ajax.php") {
+                                                header("Referer", current)
+                                                header("X-Requested-With", "XMLHttpRequest")
+                                                header("Content-Type", "application/x-www-form-urlencoded")
+                                                header("User-Agent", UA)
+                                                setBody("action=$ajaxAction&season=$seasonId&page=$page")
+                                            }.bodyAsText()
+                                        }.getOrNull().orEmpty()
+                                        if (ajaxBody.isBlank() || ajaxBody == "0" || ajaxBody == "-1") break
+                                        val epAnchors = Jsoup.parse(ajaxBody, base).select("a[href]")
+                                        if (epAnchors.isEmpty()) break
+                                        val match = epAnchors.map { a ->
+                                            val href = a.absUrl("href"); val txt = a.text()
+                                            val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                                            val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
+                                                ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                                            num to href
+                                        }.firstOrNull { it.first == ep }?.second
+                                        if (match != null) {
+                                            movieUrl = match
+                                            foundByAjax = true
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            if (!foundByAjax) {
+                                val epLink = sDoc.select("a[href]").map { a ->
+                                    val href = a.absUrl("href"); val txt = a.text()
+                                    val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                                    val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                                        ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
+                                    num to href
+                                }.firstOrNull { it.first == ep && it.second != current }?.second
+                                if (epLink != null) movieUrl = epLink
+                            }
                         }
                     }
                     val finalUrl = movieUrl
@@ -1715,6 +1760,7 @@ get("/api/debug-arabseed-eps") {
 
                 call.respondText("{\"success\":false,\"error\":\"ALL_SOURCES_FAILED\"}", ContentType.Application.Json)
             }
+
 
             get("/api/extract") {
                 val name = call.request.queryParameters["name"] ?: "Inception"
