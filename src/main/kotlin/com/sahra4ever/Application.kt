@@ -826,7 +826,31 @@ fun main() {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
-
+get("/api/debug-arabseed-eps") {
+                val name = call.request.queryParameters["name"] ?: "Breaking Bad"
+                try {
+                    val base = resolveFinalBase()
+                    val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
+                    val movieUrl = Jsoup.parse(searchHtml, base).select("a[href]").firstOrNull { a ->
+                        val href = a.absUrl("href"); val txt = a.text()
+                        href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
+                            !href.contains("/category/") && !href.contains("/home") &&
+                            !href.contains("/page/") && !href.contains("/tag/") &&
+                            txt.contains(name, true)
+                    }?.absUrl("href")
+                    if (movieUrl == null) { call.respondText("{\"error\":\"NO_SERIES_PAGE\"}", ContentType.Application.Json); return@get }
+                    val doc = Jsoup.parse(fetchHtml(movieUrl, "$base/"), movieUrl)
+                    val anchors = doc.select("a[href]").mapNotNull { a ->
+                        val href = a.absUrl("href")
+                        val txt = a.text().trim()
+                        val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                        if (href == movieUrl) null else "\"${jsonEscape(hd.take(120))} | ${jsonEscape(txt.take(40))}\""
+                    }.take(60)
+                    call.respondText("{\"seriesPage\":\"${jsonEscape(movieUrl)}\",\"anchors\":[" + anchors.joinToString(",") + "]}", ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+}
             get("/api/debug-qisat") {
                 val name = call.request.queryParameters["name"] ?: "شراب التوت"
                 try {
