@@ -856,6 +856,86 @@ get("/api/debug-arabseed-eps") {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
 }
+            get("/api/debug-arabseed-structure") {
+                val name = call.request.queryParameters["name"] ?: "Breaking Bad"
+                try {
+                    val base = resolveFinalBase()
+                    val searchUrl = "$base/?s=" + name.trim().replace(" ", "+")
+                    val searchHtml = fetchHtml(searchUrl, "$base/")
+                    val searchCands = Jsoup.parse(searchHtml, base).select("a[href]").mapNotNull { a ->
+                        val href = a.absUrl("href"); val txt = a.text().trim()
+                        if (href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
+                            !href.contains("/category/") && !href.contains("/home") &&
+                            !href.contains("/page/") && !href.contains("/tag/") &&
+                            txt.contains(name, true)
+                        ) txt to href else null
+                    }.distinctBy { it.second }
+
+                    val searchLinks = searchCands.take(25).map { (txt, href) ->
+                        val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                        "\"${jsonEscape(hd.take(140))} | ${jsonEscape(txt.take(50))}\""
+                    }
+
+                    val target = searchCands.firstOrNull { (_, h) ->
+                        val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                        hd.contains("مسلسل") && !hd.contains("فيلم")
+                    }?.second ?: searchCands.firstOrNull()?.second
+
+                    if (target == null) {
+                        call.respondText("{\"error\":\"NO_TARGET\",\"searchLinks\":[${searchLinks.joinToString(",")}]}", ContentType.Application.Json)
+                        return@get
+                    }
+
+                    val epHtml = fetchHtml(target, "$base/")
+                    val doc = Jsoup.parse(epHtml, target)
+
+                    val seriesOrSeasonLinks = doc.select("a[href]").mapNotNull { a ->
+                        val href = a.absUrl("href"); val txt = a.text().trim()
+                        val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                        val interesting = hd.contains("/selary/") || hd.contains("/series/") ||
+                            hd.contains("الموسم") || hd.contains("الحلقة") ||
+                            txt.contains("الموسم") || txt.contains("الحلقة") || txt.contains("جميع") ||
+                            a.parents().any { p ->
+                                val cls = p.className().lowercase()
+                                cls.contains("bread") || cls.contains("season") || cls.contains("episode") || cls.contains("list")
+                            }
+                        if (href != target && interesting) {
+                            "\"${jsonEscape(hd.take(140))} | ${jsonEscape(txt.take(50))}\""
+                        } else null
+                    }.distinct().take(40)
+
+                    val seasonAndEpElements = doc.select(
+                        "[class*=season],[class*=Season],[class*=episode],[class*=Episode]," +
+                            "[id*=season],[id*=episode],[data-season],[data-post],[data-id],select"
+                    ).take(30).map { el ->
+                        val info = "${el.tagName()}#${el.id()}.${el.className()} " +
+                            "data-id=${el.attr("data-id")} data-post=${el.attr("data-post")} data-season=${el.attr("data-season")} " +
+                            "| ${el.text().trim().take(80)}"
+                        "\"${jsonEscape(info)}\""
+                    }
+
+                    val scriptHints = doc.select("script").map { it.data() }.flatMap { js ->
+                        Regex("""(?:admin-ajax\.php|action\s*[:=]\s*['"][^'"]+['"]|data-season|seasons|episodes)[^\n;]{0,120}""", RegexOption.IGNORE_CASE)
+                            .findAll(js).map { it.value.trim() }.toList()
+                    }.distinct().take(20).map { "\"${jsonEscape(it)}\"" }
+
+                    val targetDec = runCatching { URLDecoder.decode(target, "UTF-8") }.getOrDefault(target)
+                    call.respondText(
+                        "{" +
+                            "\"base\":\"${jsonEscape(base)}\"," +
+                            "\"target\":\"${jsonEscape(targetDec)}\"," +
+                            "\"searchLinks\":[${searchLinks.joinToString(",")}]," +
+                            "\"seriesOrSeasonLinks\":[${seriesOrSeasonLinks.joinToString(",")}]," +
+                            "\"seasonAndEpElements\":[${seasonAndEpElements.joinToString(",")}]," +
+                            "\"scriptHints\":[${scriptHints.joinToString(",")}]" +
+                            "}",
+                        ContentType.Application.Json
+                    )
+                } catch (e: Exception) {
+                    call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
+            }
+
             get("/api/debug-qisat") {
                 val name = call.request.queryParameters["name"] ?: "شراب التوت"
                 try {
