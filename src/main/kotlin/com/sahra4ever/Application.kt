@@ -280,7 +280,7 @@ private suspend fun resolvePackerM3u8(embedUrl: String): Pair<String, String>? =
     } else null
 } catch (_: Exception) { null }
 
-private suspend fun resolveMyCima(query: String): Map<String, String>? {
+private suspend fun resolveMyCima(query: String, episode: Int? = null): Map<String, String>? {
     val base = resolveMyCimaBase()
     val enc = URLEncoder.encode(query.trim(), "UTF-8")
     val rss = fetchHtml("$base/search/$enc/feed/", "$base/")
@@ -294,7 +294,19 @@ private suspend fun resolveMyCima(query: String): Map<String, String>? {
     val movie = items.firstOrNull { normTitle(it.first).contains(q) } ?: return null
 
     val movieHtml = fetchHtml(movie.second, "$base/")
-    val mdoc = Jsoup.parse(movieHtml, movie.second)
+    var mdoc = Jsoup.parse(movieHtml, movie.second)
+    if (episode != null) {
+        runCatching {
+            val epLink = mdoc.select("a[href]").map { a ->
+                val href = a.absUrl("href"); val txt = a.text()
+                val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\\s]*(\\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                    ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\\s]*(\\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
+                num to href
+            }.firstOrNull { it.first == episode && it.second != movie.second }?.second
+            if (epLink != null) mdoc = Jsoup.parse(fetchHtml(epLink, movie.second), epLink)
+        }
+    }
 
     val cand = mutableListOf<String>()
     mdoc.select("[data-watch]").forEach { el ->
@@ -798,7 +810,6 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
     }
     return null
 }
-
 private val watchCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
 
 fun main() {
@@ -1420,7 +1431,8 @@ fun main() {
             get("/api/mycima") {
                 val name = call.request.queryParameters["name"] ?: "Spider man"
                 try {
-                    val r = resolveMyCima(name)
+                    val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+                    val r = resolveMyCima(name, ep)
                     if (r == null) { call.respondText("{\"success\":false,\"error\":\"MYCIMA_NO_LINK\"}", ContentType.Application.Json); return@get }
                     call.respondText("{\"success\":true,\"source\":\"mycima\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
                 } catch (e: Exception) {
@@ -1502,7 +1514,8 @@ fun main() {
             get("/api/watch") {
                 val name = call.request.queryParameters["name"] ?: "Inception"
                 val force = call.request.queryParameters["source"]
-                val cacheKey = if (force == null) name else "$name@$force"
+                val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+                val cacheKey = (if (force == null) name else "$name@$force") + "|ep=" + (ep ?: 1)
                 val now = System.currentTimeMillis()
                 watchCache[cacheKey]?.let { (json, ts) ->
                     if (now - ts < 600_000) { call.respondText(json, ContentType.Application.Json); return@get }
@@ -1511,24 +1524,39 @@ fun main() {
                 val arabJson: String? = if (force == "mycima") null else try {
                     val base = resolveFinalBase()
                     val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
-                    val movieUrl = Jsoup.parse(searchHtml, base).select("a[href]").firstOrNull { a ->
+                    var movieUrl = Jsoup.parse(searchHtml, base).select("a[href]").firstOrNull { a ->
                         val href = a.absUrl("href"); val txt = a.text()
                         href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
                             !href.contains("/category/") && !href.contains("/home") &&
                             !href.contains("/page/") && !href.contains("/tag/") &&
                             txt.contains(name, true)
                     }?.absUrl("href")
-                    if (movieUrl == null) null else {
-                        val guess = movieUrl.trimEnd('/') + "/watch"
+                    val current = movieUrl
+                    if (current != null && ep != null) {
+                        runCatching {
+                            val sDoc = Jsoup.parse(fetchHtml(current, "$base/"), current)
+                            val epLink = sDoc.select("a[href]").map { a ->
+                                val href = a.absUrl("href"); val txt = a.text()
+                                val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                                val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\\s]*(\\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                                    ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\\s]*(\\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
+                                num to href
+                            }.firstOrNull { it.first == ep && it.second != current }?.second
+                            if (epLink != null) movieUrl = epLink
+                        }
+                    }
+                    val finalUrl = movieUrl
+                    if (finalUrl == null) null else {
+                        val guess = finalUrl.trimEnd('/') + "/watch"
                         var watchUrl = guess
                         var watchDoc: Document? = try {
-                            val d = Jsoup.parse(fetchHtml(guess, movieUrl), guess)
+                            val d = Jsoup.parse(fetchHtml(guess, finalUrl), guess)
                             if (d.selectFirst("iframe#videoIframe") != null) d else null
                         } catch (_: Exception) { null }
                         if (watchDoc == null) {
-                            val movieHtml = fetchHtml(movieUrl, "$base/")
-                            watchUrl = Jsoup.parse(movieHtml, movieUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
-                            watchDoc = Jsoup.parse(fetchHtml(watchUrl, movieUrl), watchUrl)
+                            val movieHtml = fetchHtml(finalUrl, "$base/")
+                            watchUrl = Jsoup.parse(movieHtml, finalUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
+                            watchDoc = Jsoup.parse(fetchHtml(watchUrl, finalUrl), watchUrl)
                         }
                         val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
                         if (playUrl == null) null else {
@@ -1545,7 +1573,7 @@ fun main() {
                 }
 
                 val myJson: String? = if (force == "arabseed") null else try {
-                    val r = resolveMyCima(name)
+                    val r = resolveMyCima(name, ep)
                     if (r == null) null else
                         "{\"success\":true,\"source\":\"mycima\",\"kind\":\"m3u8\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}"
                 } catch (_: Exception) { null }
