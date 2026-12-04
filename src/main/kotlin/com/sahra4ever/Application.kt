@@ -1544,7 +1544,8 @@ get("/api/debug-arabseed-eps") {
                 val name = call.request.queryParameters["name"] ?: "Inception"
                 val force = call.request.queryParameters["source"]
                 val ep = call.request.queryParameters["episode"]?.toIntOrNull()
-                val cacheKey = (if (force == null) name else "$name@$force") + "|ep=" + (ep ?: 1)
+                val season = call.request.queryParameters["season"]?.toIntOrNull()
+                val cacheKey = (if (force == null) name else "$name@$force") + "|s=" + (season ?: 1) + "|ep=" + (ep ?: 1)
                 val now = System.currentTimeMillis()
                 watchCache[cacheKey]?.let { (json, ts) ->
                     if (now - ts < 600_000) { call.respondText(json, ContentType.Application.Json); return@get }
@@ -1560,12 +1561,26 @@ get("/api/debug-arabseed-eps") {
                             !href.contains("/page/") && !href.contains("/tag/") &&
                             txt.contains(name, true))) null else txt to href
                     }
-                    val seriesCands = allCands.filter { (_, h) ->
-                        val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
-                        hd.contains("مسلسل") && !hd.contains("فيلم")
+                    var movieUrl: String? = null
+                    if (ep != null) {
+                        val seasonWords = listOf("", "الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع", "العاشر")
+                        val seasonWord = seasonWords.getOrNull(season ?: 0).orEmpty()
+                        movieUrl = allCands.firstOrNull { (_, h) ->
+                            val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                            hd.contains("الحلقة-$ep") && (seasonWord.isEmpty() || hd.contains(seasonWord))
+                        }?.second ?: allCands.firstOrNull { (_, h) ->
+                            val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                            hd.contains("الحلقة-$ep")
+                        }?.second
                     }
-                    val pool = if (ep != null) seriesCands.ifEmpty { allCands } else allCands
-                    var movieUrl = pool.firstOrNull()?.second
+                    if (movieUrl == null) {
+                        val seriesCands = allCands.filter { (_, h) ->
+                            val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                            hd.contains("مسلسل") && !hd.contains("فيلم")
+                        }
+                        val pool = if (ep != null) seriesCands.ifEmpty { allCands } else allCands
+                        movieUrl = pool.firstOrNull()?.second
+                    }
                     val current = movieUrl
                     if (current != null && ep != null) {
                         runCatching {
