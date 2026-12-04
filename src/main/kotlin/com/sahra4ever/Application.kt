@@ -831,13 +831,18 @@ get("/api/debug-arabseed-eps") {
                 try {
                     val base = resolveFinalBase()
                     val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
-                    val movieUrl = Jsoup.parse(searchHtml, base).select("a[href]").firstOrNull { a ->
+                    val allCands = Jsoup.parse(searchHtml, base).select("a[href]").mapNotNull { a ->
                         val href = a.absUrl("href"); val txt = a.text()
-                        href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
+                        if (!(href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
                             !href.contains("/category/") && !href.contains("/home") &&
                             !href.contains("/page/") && !href.contains("/tag/") &&
-                            txt.contains(name, true)
-                    }?.absUrl("href")
+                            txt.contains(name, true))) null else txt to href
+                    }
+                    val seriesCands = allCands.filter { (_, h) ->
+                        val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                        hd.contains("مسلسل") && !hd.contains("فيلم")
+                    }
+                    val movieUrl = (seriesCands.ifEmpty { allCands }).firstOrNull()?.second
                     if (movieUrl == null) { call.respondText("{\"error\":\"NO_SERIES_PAGE\"}", ContentType.Application.Json); return@get }
                     val doc = Jsoup.parse(fetchHtml(movieUrl, "$base/"), movieUrl)
                     val anchors = doc.select("a[href]").mapNotNull { a ->
@@ -1548,13 +1553,19 @@ get("/api/debug-arabseed-eps") {
                 val arabJson: String? = if (force == "mycima") null else try {
                     val base = resolveFinalBase()
                     val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
-                    var movieUrl = Jsoup.parse(searchHtml, base).select("a[href]").firstOrNull { a ->
+                    val allCands = Jsoup.parse(searchHtml, base).select("a[href]").mapNotNull { a ->
                         val href = a.absUrl("href"); val txt = a.text()
-                        href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
+                        if (!(href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
                             !href.contains("/category/") && !href.contains("/home") &&
                             !href.contains("/page/") && !href.contains("/tag/") &&
-                            txt.contains(name, true)
-                    }?.absUrl("href")
+                            txt.contains(name, true))) null else txt to href
+                    }
+                    val seriesCands = allCands.filter { (_, h) ->
+                        val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                        hd.contains("مسلسل") && !hd.contains("فيلم")
+                    }
+                    val pool = if (ep != null) seriesCands.ifEmpty { allCands } else allCands
+                    var movieUrl = pool.firstOrNull()?.second
                     val current = movieUrl
                     if (current != null && ep != null) {
                         runCatching {
