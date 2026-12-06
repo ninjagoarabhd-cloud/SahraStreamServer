@@ -15,13 +15,18 @@ import io.ktor.server.engine.*
 import io.ktor.server.netty.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 private const val UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
@@ -810,7 +815,111 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
     }
     return null
 }
-private val watchCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+private val watchCache = ConcurrentHashMap<String, Triple<String, Long, String>>()
+private val negativeCache = ConcurrentHashMap<String, Long>()
+private val inflight = ConcurrentHashMap<String, CompletableDeferred<String>>()
+
+private const val NEGATIVE_TTL_MS = 45_000L
+
+private fun ttlForKind(kind: String): Long =
+    if (kind == "play") 6L * 3_600_000L else 600_000L
+
+private val sourceSemaphores = mapOf(
+    "arabseed" to Semaphore(6),
+    "mycima" to Semaphore(6),
+    "qisat" to Semaphore(6),
+    "anslayer" to Semaphore(6)
+)
+
+private fun semaphoreFor(source: String): Semaphore =
+    sourceSemaphores[source] ?: Semaphore(6)
+
+private class SourceStats {
+    val hits = AtomicLong(0)
+    val misses = AtomicLong(0)
+    val negative = AtomicLong(0)
+    val inflightWaits = AtomicLong(0)
+    val refreshes = AtomicLong(0)
+}
+
+private val statsMap = mapOf(
+    "arabseed" to SourceStats(),
+    "mycima" to SourceStats(),
+    "qisat" to SourceStats(),
+    "anslayer" to SourceStats()
+)
+
+private suspend fun singleFlightResolve(
+    key: String,
+    statSource: String,
+    refresh: Boolean,
+    failureJson: String,
+    block: suspend () -> Pair<String, String>?
+): String {
+    val now = System.currentTimeMillis()
+    if (!refresh) {
+        watchCache[key]?.let { (json, ts, kind) ->
+            if (now - ts < ttlForKind(kind)) {
+                statsMap[statSource]?.hits?.incrementAndGet()
+                return json
+            }
+        }
+        negativeCache[key]?.let { ts ->
+            if (now - ts < NEGATIVE_TTL_MS) {
+                statsMap[statSource]?.negative?.incrementAndGet()
+                return failureJson
+            }
+        }
+        val myDeferred = CompletableDeferred<String>()
+        val existing = inflight.putIfAbsent(key, myDeferred)
+        if (existing != null) {
+            statsMap[statSource]?.inflightWaits?.incrementAndGet()
+            return existing.await()
+        }
+        statsMap[statSource]?.misses?.incrementAndGet()
+        try {
+            val res = block()
+            if (res != null) {
+                val (json, kind) = res
+                watchCache[key] = Triple(json, System.currentTimeMillis(), kind)
+                negativeCache.remove(key)
+                myDeferred.complete(json)
+                return json
+            } else {
+                negativeCache[key] = System.currentTimeMillis()
+                myDeferred.complete(failureJson)
+                return failureJson
+            }
+        } catch (e: Throwable) {
+            myDeferred.completeExceptionally(e)
+            throw e
+        } finally {
+            inflight.remove(key, myDeferred)
+        }
+    } else {
+        statsMap[statSource]?.refreshes?.incrementAndGet()
+        val myDeferred = CompletableDeferred<String>()
+        inflight[key] = myDeferred
+        try {
+            val res = block()
+            if (res != null) {
+                val (json, kind) = res
+                watchCache[key] = Triple(json, System.currentTimeMillis(), kind)
+                negativeCache.remove(key)
+                myDeferred.complete(json)
+                return json
+            } else {
+                myDeferred.complete(failureJson)
+                return failureJson
+            }
+        } catch (e: Throwable) {
+            myDeferred.completeExceptionally(e)
+            throw e
+        } finally {
+            inflight.remove(key, myDeferred)
+        }
+    }
+}
 
 fun main() {
     val port = System.getenv("PORT")?.toIntOrNull() ?: 8080
@@ -826,7 +935,8 @@ fun main() {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
             }
-get("/api/debug-arabseed-eps") {
+
+            get("/api/debug-arabseed-eps") {
                 val name = call.request.queryParameters["name"] ?: "Breaking Bad"
                 try {
                     val base = resolveFinalBase()
@@ -855,7 +965,8 @@ get("/api/debug-arabseed-eps") {
                 } catch (e: Exception) {
                     call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
-}
+            }
+
             get("/api/debug-arabseed-structure") {
                 val name = call.request.queryParameters["name"] ?: "Breaking Bad"
                 try {
@@ -1539,11 +1650,23 @@ get("/api/debug-arabseed-eps") {
 
             get("/api/mycima") {
                 val name = call.request.queryParameters["name"] ?: "Spider man"
+                val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+                val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
+                val key = "mycima|$name|ep=${ep ?: 1}"
                 try {
-                    val ep = call.request.queryParameters["episode"]?.toIntOrNull()
-                    val r = resolveMyCima(name, ep)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"MYCIMA_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"mycima\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                    val json = singleFlightResolve(
+                        key = key,
+                        statSource = "mycima",
+                        refresh = refresh,
+                        failureJson = "{\"success\":false,\"error\":\"MYCIMA_NO_LINK\"}"
+                    ) {
+                        val r = semaphoreFor("mycima").withPermit { resolveMyCima(name, ep) }
+                        if (r == null) null else {
+                            val kind = r["kind"] ?: "m3u8"
+                            "{\"success\":true,\"source\":\"mycima\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
+                        }
+                    }
+                    call.respondText(json, ContentType.Application.Json)
                 } catch (e: Exception) {
                     call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
@@ -1551,39 +1674,91 @@ get("/api/debug-arabseed-eps") {
 
             get("/api/anslayer") {
                 val name = call.request.queryParameters["name"] ?: "Naruto"
+                val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+                val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
+                val key = "anslayer|$name|ep=${ep ?: 1}"
                 try {
-                    val ep = call.request.queryParameters["episode"]?.toIntOrNull()
-                    val r = resolveAnimeSlayer(name, ep)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"ANSLAYER_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                    val json = singleFlightResolve(
+                        key = key,
+                        statSource = "anslayer",
+                        refresh = refresh,
+                        failureJson = "{\"success\":false,\"error\":\"ANSLAYER_NO_LINK\"}"
+                    ) {
+                        val r = semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep) }
+                        if (r == null) null else {
+                            val kind = r["kind"] ?: "video"
+                            "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
+                        }
+                    }
+                    call.respondText(json, ContentType.Application.Json)
                 } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
             }
 
             get("/api/qisat") {
                 val name = call.request.queryParameters["name"] ?: "عثمان"
+                val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+                val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
+                val key = "qisat|$name|ep=${ep ?: 1}"
                 try {
-                    val ep = call.request.queryParameters["episode"]?.toIntOrNull()
-                    val r = resolveQisatTv(name, ep)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"QISAT_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                    val json = singleFlightResolve(
+                        key = key,
+                        statSource = "qisat",
+                        refresh = refresh,
+                        failureJson = "{\"success\":false,\"error\":\"QISAT_NO_LINK\"}"
+                    ) {
+                        val r = semaphoreFor("qisat").withPermit { resolveQisatTv(name, ep) }
+                        if (r == null) null else {
+                            val kind = r["kind"] ?: "m3u8"
+                            "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
+                        }
+                    }
+                    call.respondText(json, ContentType.Application.Json)
                 } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
             }
 
             get("/api/anime") {
                 val name = call.request.queryParameters["name"] ?: "Naruto"
                 val ep = call.request.queryParameters["episode"]?.toIntOrNull()
-                val r = try { resolveAnimeSlayer(name, ep) } catch (_: Exception) { null }
-                if (r == null) { call.respondText("{\"success\":false,\"error\":\"ANIME_NO_LINK\"}", ContentType.Application.Json); return@get }
-                call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
+                val key = "anime|$name|ep=${ep ?: 1}"
+                try {
+                    val json = singleFlightResolve(
+                        key = key,
+                        statSource = "anslayer",
+                        refresh = refresh,
+                        failureJson = "{\"success\":false,\"error\":\"ANIME_NO_LINK\"}"
+                    ) {
+                        val r = try { semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep) } } catch (_: Exception) { null }
+                        if (r == null) null else {
+                            val kind = r["kind"] ?: "video"
+                            "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
+                        }
+                    }
+                    call.respondText(json, ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+                }
             }
 
             get("/api/turkish") {
                 val name = call.request.queryParameters["name"] ?: "عثمان"
+                val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+                val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
+                val key = "turkish|$name|ep=${ep ?: 1}"
                 try {
-                    val ep = call.request.queryParameters["episode"]?.toIntOrNull()
-                    val r = resolveQisatTv(name, ep)
-                    if (r == null) { call.respondText("{\"success\":false,\"error\":\"TURKISH_NO_LINK\"}", ContentType.Application.Json); return@get }
-                    call.respondText("{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"${r["kind"]}\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}", ContentType.Application.Json)
+                    val json = singleFlightResolve(
+                        key = key,
+                        statSource = "qisat",
+                        refresh = refresh,
+                        failureJson = "{\"success\":false,\"error\":\"TURKISH_NO_LINK\"}"
+                    ) {
+                        val r = semaphoreFor("qisat").withPermit { resolveQisatTv(name, ep) }
+                        if (r == null) null else {
+                            val kind = r["kind"] ?: "m3u8"
+                            "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
+                        }
+                    }
+                    call.respondText(json, ContentType.Application.Json)
                 } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
             }
 
@@ -1620,147 +1795,160 @@ get("/api/debug-arabseed-eps") {
                 }
             }
 
-                        get("/api/watch") {
+            get("/api/watch") {
                 val name = call.request.queryParameters["name"] ?: "Inception"
                 val force = call.request.queryParameters["source"]
                 val ep = call.request.queryParameters["episode"]?.toIntOrNull()
                 val season = call.request.queryParameters["season"]?.toIntOrNull()
+                val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
                 val cacheKey = (if (force == null) name else "$name@$force") + "|s=" + (season ?: 1) + "|ep=" + (ep ?: 1)
-                val now = System.currentTimeMillis()
-                watchCache[cacheKey]?.let { (json, ts) ->
-                    if (now - ts < 600_000) { call.respondText(json, ContentType.Application.Json); return@get }
-                }
+                val statSource = if (force == "mycima") "mycima" else "arabseed"
 
-                val arabJson: String? = if (force == "mycima") null else try {
-                    val base = resolveFinalBase()
-                    val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
-                    val allCands = Jsoup.parse(searchHtml, base).select("a[href]").mapNotNull { a ->
-                        val href = a.absUrl("href"); val txt = a.text()
-                        if (!(href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
-                            !href.contains("/category/") && !href.contains("/home") &&
-                            !href.contains("/page/") && !href.contains("/tag/") &&
-                            txt.contains(name, true))) null else txt to href
-                    }
-                    val seasonWords = listOf("", "الاول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع", "العاشر")
-                    val seasonWord = seasonWords.getOrNull(season ?: 0).orEmpty()
-                    var movieUrl: String? = null
-                    if (ep != null) {
-                        movieUrl = allCands.firstOrNull { (_, h) ->
-                            val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
-                                .replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
-                            hd.contains("الحلقة-$ep") && (seasonWord.isEmpty() || hd.contains(seasonWord))
-                        }?.second
-                    }
-                    if (movieUrl == null) {
-                        val seriesCands = allCands.filter { (_, h) ->
-                            val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
-                            hd.contains("مسلسل") && !hd.contains("فيلم")
-                        }
-                        val pool = if (ep != null) seriesCands.ifEmpty { allCands } else allCands
-                        movieUrl = pool.firstOrNull()?.second
-                    }
-                    val current = movieUrl
-                    if (current != null && ep != null) {
-                        runCatching {
-                            val epHtml = fetchHtml(current, "$base/")
-                            val sDoc = Jsoup.parse(epHtml, current)
-                            val seasonEls = sDoc.select("li.season-item[data-season]")
-                            var foundByAjax = false
-                            if (seasonEls.isNotEmpty()) {
-                                val seasonId = if (season != null) {
-                                    seasonEls.firstOrNull { el ->
-                                        val t = el.text().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
-                                        (seasonWord.isNotEmpty() && t.contains(seasonWord)) ||
-                                            Regex("""\b$season\b""").containsMatchIn(t)
-                                    }?.attr("data-season")
-                                } else {
-                                    (sDoc.selectFirst("li.season-item.selected[data-season]") ?: seasonEls.firstOrNull())?.attr("data-season")
+                try {
+                    val outJson = singleFlightResolve(
+                        key = cacheKey,
+                        statSource = statSource,
+                        refresh = refresh,
+                        failureJson = "{\"success\":false,\"error\":\"ALL_SOURCES_FAILED\"}"
+                    ) {
+                        val arabJson: String? = if (force == "mycima") null else try {
+                            semaphoreFor("arabseed").withPermit {
+                                val base = resolveFinalBase()
+                                val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
+                                val allCands = Jsoup.parse(searchHtml, base).select("a[href]").mapNotNull { a ->
+                                    val href = a.absUrl("href"); val txt = a.text()
+                                    if (!(href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
+                                        !href.contains("/category/") && !href.contains("/home") &&
+                                        !href.contains("/page/") && !href.contains("/tag/") &&
+                                        txt.contains(name, true))) null else txt to href
                                 }
-                                val ajaxAction = Regex("""action=([A-Za-z0-9_-]+)&season=""").find(epHtml)?.groupValues?.get(1)
-                                    ?: Regex("""action["']?\s*[:=]\s*["']([A-Za-z0-9_-]*episodes[A-Za-z0-9_-]*)["']""", RegexOption.IGNORE_CASE)
-                                        .find(epHtml)?.groupValues?.get(1)
-                                if (!seasonId.isNullOrBlank() && !ajaxAction.isNullOrBlank()) {
-                                    for (page in 1..15) {
-                                        val ajaxBody = runCatching {
-                                            httpClient.post("$base/wp-admin/admin-ajax.php") {
-                                                header("Referer", current)
-                                                header("X-Requested-With", "XMLHttpRequest")
-                                                header("Content-Type", "application/x-www-form-urlencoded")
-                                                header("User-Agent", UA)
-                                                setBody("action=$ajaxAction&season=$seasonId&page=$page")
-                                            }.bodyAsText()
-                                        }.getOrNull().orEmpty()
-                                        if (ajaxBody.isBlank() || ajaxBody == "0" || ajaxBody == "-1") break
-                                        val epAnchors = Jsoup.parse(ajaxBody, base).select("a[href]")
-                                        if (epAnchors.isEmpty()) break
-                                        val match = epAnchors.map { a ->
-                                            val href = a.absUrl("href"); val txt = a.text()
-                                            val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
-                                            val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
-                                                ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
-                                            num to href
-                                        }.firstOrNull { it.first == ep }?.second
-                                        if (match != null) {
-                                            movieUrl = match
-                                            foundByAjax = true
-                                            break
+                                val seasonWords = listOf("", "الاول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع", "العاشر")
+                                val seasonWord = seasonWords.getOrNull(season ?: 0).orEmpty()
+                                var movieUrl: String? = null
+                                if (ep != null) {
+                                    movieUrl = allCands.firstOrNull { (_, h) ->
+                                        val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                                            .replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+                                        hd.contains("الحلقة-$ep") && (seasonWord.isEmpty() || hd.contains(seasonWord))
+                                    }?.second
+                                }
+                                if (movieUrl == null) {
+                                    val seriesCands = allCands.filter { (_, h) ->
+                                        val hd = runCatching { URLDecoder.decode(h, "UTF-8") }.getOrDefault(h)
+                                        hd.contains("مسلسل") && !hd.contains("فيلم")
+                                    }
+                                    val pool = if (ep != null) seriesCands.ifEmpty { allCands } else allCands
+                                    movieUrl = pool.firstOrNull()?.second
+                                }
+                                val current = movieUrl
+                                if (current != null && ep != null) {
+                                    runCatching {
+                                        val epHtml = fetchHtml(current, "$base/")
+                                        val sDoc = Jsoup.parse(epHtml, current)
+                                        val seasonEls = sDoc.select("li.season-item[data-season]")
+                                        var foundByAjax = false
+                                        if (seasonEls.isNotEmpty()) {
+                                            val seasonId = if (season != null) {
+                                                seasonEls.firstOrNull { el ->
+                                                    val t = el.text().replace("أ", "ا").replace("إ", "ا").replace("آ", "ا")
+                                                    (seasonWord.isNotEmpty() && t.contains(seasonWord)) ||
+                                                        Regex("""\b$season\b""").containsMatchIn(t)
+                                                }?.attr("data-season")
+                                            } else {
+                                                (sDoc.selectFirst("li.season-item.selected[data-season]") ?: seasonEls.firstOrNull())?.attr("data-season")
+                                            }
+                                            val ajaxAction = Regex("""action=([A-Za-z0-9_-]+)&season=""").find(epHtml)?.groupValues?.get(1)
+                                                ?: Regex("""action["']?\s*[:=]\s*["']([A-Za-z0-9_-]*episodes[A-Za-z0-9_-]*)["']""", RegexOption.IGNORE_CASE)
+                                                    .find(epHtml)?.groupValues?.get(1)
+                                            if (!seasonId.isNullOrBlank() && !ajaxAction.isNullOrBlank()) {
+                                                for (page in 1..15) {
+                                                    val ajaxBody = runCatching {
+                                                        httpClient.post("$base/wp-admin/admin-ajax.php") {
+                                                            header("Referer", current)
+                                                            header("X-Requested-With", "XMLHttpRequest")
+                                                            header("Content-Type", "application/x-www-form-urlencoded")
+                                                            header("User-Agent", UA)
+                                                            setBody("action=$ajaxAction&season=$seasonId&page=$page")
+                                                        }.bodyAsText()
+                                                    }.getOrNull().orEmpty()
+                                                    if (ajaxBody.isBlank() || ajaxBody == "0" || ajaxBody == "-1") break
+                                                    val epAnchors = Jsoup.parse(ajaxBody, base).select("a[href]")
+                                                    if (epAnchors.isEmpty()) break
+                                                    val match = epAnchors.map { a ->
+                                                        val href = a.absUrl("href"); val txt = a.text()
+                                                        val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                                                        val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
+                                                            ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                                                        num to href
+                                                    }.firstOrNull { it.first == ep }?.second
+                                                    if (match != null) {
+                                                        movieUrl = match
+                                                        foundByAjax = true
+                                                        break
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (!foundByAjax) {
+                                            val epLink = sDoc.select("a[href]").map { a ->
+                                                val href = a.absUrl("href"); val txt = a.text()
+                                                val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
+                                                val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                                                    ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
+                                                num to href
+                                            }.firstOrNull { it.first == ep && it.second != current }?.second
+                                            if (epLink != null) movieUrl = epLink
                                         }
                                     }
                                 }
+                                val finalUrl = movieUrl
+                                if (finalUrl == null) null else {
+                                    val guess = finalUrl.trimEnd('/') + "/watch"
+                                    var watchUrl = guess
+                                    var watchDoc: Document? = try {
+                                        val d = Jsoup.parse(fetchHtml(guess, finalUrl), guess)
+                                        if (d.selectFirst("iframe#videoIframe") != null) d else null
+                                    } catch (_: Exception) { null }
+                                    if (watchDoc == null) {
+                                        val movieHtml = fetchHtml(finalUrl, "$base/")
+                                        watchUrl = Jsoup.parse(movieHtml, finalUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
+                                        watchDoc = Jsoup.parse(fetchHtml(watchUrl, finalUrl), watchUrl)
+                                    }
+                                    val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
+                                    if (playUrl == null) null else {
+                                        val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
+                                        "{\"success\":true,\"source\":\"arabseed\",\"kind\":\"play\",\"base\":\"" + jsonEscape(base) + "\",\"playUrl\":\"" + jsonEscape(playUrl) + "\",\"referer\":\"https://govid.live/\",\"altServers\":[" +
+                                            altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
+                                    }
+                                }
                             }
-                            if (!foundByAjax) {
-                                val epLink = sDoc.select("a[href]").map { a ->
-                                    val href = a.absUrl("href"); val txt = a.text()
-                                    val hd = runCatching { URLDecoder.decode(href, "UTF-8") }.getOrDefault(href)
-                                    val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
-                                        ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
-                                    num to href
-                                }.firstOrNull { it.first == ep && it.second != current }?.second
-                                if (epLink != null) movieUrl = epLink
-                            }
-                        }
-                    }
-                    val finalUrl = movieUrl
-                    if (finalUrl == null) null else {
-                        val guess = finalUrl.trimEnd('/') + "/watch"
-                        var watchUrl = guess
-                        var watchDoc: Document? = try {
-                            val d = Jsoup.parse(fetchHtml(guess, finalUrl), guess)
-                            if (d.selectFirst("iframe#videoIframe") != null) d else null
                         } catch (_: Exception) { null }
-                        if (watchDoc == null) {
-                            val movieHtml = fetchHtml(finalUrl, "$base/")
-                            watchUrl = Jsoup.parse(movieHtml, finalUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
-                            watchDoc = Jsoup.parse(fetchHtml(watchUrl, finalUrl), watchUrl)
-                        }
-                        val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
-                        if (playUrl == null) null else {
-                            val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
-                            "{\"success\":true,\"source\":\"arabseed\",\"kind\":\"play\",\"base\":\"" + jsonEscape(base) + "\",\"playUrl\":\"" + jsonEscape(playUrl) + "\",\"referer\":\"https://govid.live/\",\"altServers\":[" +
-                                altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
+
+                        if (arabJson != null) {
+                            arabJson to "play"
+                        } else {
+                            val myJson: String? = if (force == "arabseed") null else try {
+                                semaphoreFor("mycima").withPermit {
+                                    val r = resolveMyCima(name, ep)
+                                    if (r == null) null else
+                                        "{\"success\":true,\"source\":\"mycima\",\"kind\":\"m3u8\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}"
+                                }
+                            } catch (_: Exception) { null }
+                            if (myJson != null) myJson to "m3u8" else null
                         }
                     }
-                } catch (_: Exception) { null }
-
-                if (arabJson != null) {
-                    watchCache[cacheKey] = arabJson to now
-                    call.respondText(arabJson, ContentType.Application.Json); return@get
+                    call.respondText(outJson, ContentType.Application.Json)
+                } catch (e: Exception) {
+                    call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
                 }
-
-                val myJson: String? = if (force == "arabseed") null else try {
-                    val r = resolveMyCima(name, ep)
-                    if (r == null) null else
-                        "{\"success\":true,\"source\":\"mycima\",\"kind\":\"m3u8\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}"
-                } catch (_: Exception) { null }
-
-                if (myJson != null) {
-                    watchCache[cacheKey] = myJson to now
-                    call.respondText(myJson, ContentType.Application.Json); return@get
-                }
-
-                call.respondText("{\"success\":false,\"error\":\"ALL_SOURCES_FAILED\"}", ContentType.Application.Json)
             }
 
+            get("/api/stats") {
+                val body = statsMap.entries.joinToString(",") { (src, st) ->
+                    "\"$src\":{\"hits\":${st.hits.get()},\"misses\":${st.misses.get()},\"negative\":${st.negative.get()},\"inflightWaits\":${st.inflightWaits.get()},\"refreshes\":${st.refreshes.get()}}"
+                }
+                call.respondText("{$body}", ContentType.Application.Json)
+            }
 
             get("/api/extract") {
                 val name = call.request.queryParameters["name"] ?: "Inception"
