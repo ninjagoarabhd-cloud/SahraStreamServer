@@ -4,6 +4,9 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import java.util.Base64
 
+private fun sanitizeStreamUrl(url: String): String =
+    url.trim().trimEnd { it == '&' || it == '?' }
+
 fun ansEncryptToken(seed: String): String {
     val sha1 = "44D8B79265DDBB9C887320F64521A76D72F6D7D4"
     val keyBytes = (seed.take(10) + sha1.take(22)).take(16).toByteArray(Charsets.UTF_8)
@@ -85,7 +88,7 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
             val files = runCatching { ansDecryptStreams(respBody) }.getOrNull().orEmpty()
             val best = files.firstOrNull { it.contains("hh.mp4") || it.contains("/h.mp4") }
                 ?: files.firstOrNull { it.contains("s.mp4") } ?: files.firstOrNull()
-            if (best != null) return resultMap("anslayer", "video", best, "")
+            if (best != null) return resultMap("anslayer", "video", sanitizeStreamUrl(best), "")
         } else {
             val n = Regex("[?&]n=([^&]+)").find(sUrl)?.groupValues?.get(1) ?: continue
             for (mu in listOf(
@@ -97,7 +100,9 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
                 val arr = runCatching { httpClient.get(mu) { header("User-Agent", UA) }.bodyAsText() }.getOrNull().orEmpty()
                 if (arr.isBlank() || arr == "[]") continue
                 val urls = Regex(""""(https?://[^"]+)"""").findAll(arr).map { it.groupValues[1].replace("\\/", "/") }.toList()
-                for (u in urls) resolveStaticHost(u, mu, "anslayer")?.let { return it }
+                for (u in urls) resolveStaticHost(u, mu, "anslayer")?.let { res ->
+                    return res.toMutableMap().apply { this["url"] = sanitizeStreamUrl(this["url"].orEmpty()) }
+                }
             }
         }
     }
