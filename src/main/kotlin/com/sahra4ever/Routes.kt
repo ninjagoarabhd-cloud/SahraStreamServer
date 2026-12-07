@@ -15,6 +15,7 @@ import java.net.URLEncoder
 import java.util.Base64
 
 fun Routing.registerApiRoutes() {
+    registerTitleMatchRoute()
     get("/") { call.respondText("Sahra4Ever Server Running 🚀\nCurrent base: $BASE") }
 
     get("/api/resolve") {
