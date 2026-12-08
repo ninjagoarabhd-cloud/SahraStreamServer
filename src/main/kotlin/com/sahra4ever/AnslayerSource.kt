@@ -2,10 +2,95 @@ package com.sahra4ever
 
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.request
 import java.util.Base64
+import kotlin.math.max
+
+private val ANSLAYER_SEEDS = listOf("https://anslayer.com", "https://a-reslayer.com")
+private const val ANSLAYER_BASE_TTL_MS = 10L * 60L * 1000L
+
+@Volatile private var cachedAnslayerBase: String? = null
+@Volatile private var cachedAnslayerBaseTs: Long = 0L
+
+suspend fun resolveAnslayerBase(): String {
+    val cached = cachedAnslayerBase
+    val now = System.currentTimeMillis()
+    if (cached != null && now - cachedAnslayerBaseTs < ANSLAYER_BASE_TTL_MS) {
+        return cached
+    }
+    val cid = "android-app2"
+    val csec = "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd"
+    var lastError: String? = null
+    for (seed in ANSLAYER_SEEDS) {
+        try {
+            val resp = httpClient.get("$seed/anime/public/google.php") {
+                header("Client-Id", cid)
+                header("Client-Secret", csec)
+                header("User-Agent", UA)
+            }
+            if (resp.status.value == 200) {
+                val body = resp.bodyAsText().trim()
+                if (body.isNotEmpty()) {
+                    val u = resp.request.url
+                    val defaultPort = u.protocol.defaultPort
+                    val portPart = if (u.specifiedPort != 0 && u.specifiedPort != defaultPort) ":${u.specifiedPort}" else ""
+                    val origin = "${u.protocol.name}://${u.host}$portPart"
+                    cachedAnslayerBase = origin
+                    cachedAnslayerBaseTs = System.currentTimeMillis()
+                    return origin
+                }
+            }
+            lastError = "HTTP ${resp.status.value} @ $seed"
+        } catch (e: Exception) {
+            lastError = e.message ?: "error @ $seed"
+        }
+    }
+    throw IllegalStateException("ANSLAYER_NO_LIVE_BASE: ${lastError ?: "all seeds failed"}")
+}
+
+private fun anslayerMirrorUrls(liveBase: String, n: String): List<String> = buildList {
+    add("$liveBase/la/public/api/f2?n=$n")
+    add("$liveBase/la/public/api/f?n=$n")
+    for (seed in ANSLAYER_SEEDS) {
+        if (seed != liveBase) {
+            add("$seed/la/public/api/f?n=$n")
+            add("$seed/la/public/api/f2?n=$n")
+        }
+    }
+}.distinct()
 
 private fun sanitizeStreamUrl(url: String): String =
     url.trim().trimEnd { it == '&' || it == '?' }
+
+private fun cleanAnslayerQuery(raw: String): String {
+    val cleaned = raw
+        .replace(Regex("""\([^)]*\)|\[[^\]]*]"""), " ")
+        .replace(Regex("""\b(?:season|s)\s*\d+\b""", RegexOption.IGNORE_CASE), " ")
+        .replace(Regex("""الموسم\s+(?:\d+|الأول|الثاني|الثالث|الرابع|الخامس|السادس|السابع|الثامن|التاسع|العاشر)"""), " ")
+        .replace(Regex("""\b(?:19|20)\d{2}\b"""), " ")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+    return cleaned.ifBlank { raw.trim() }
+}
+
+private fun anslayerTokenOverlap(a: String, b: String): Double {
+    val t1 = a.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.isNotBlank() }.toSet()
+    val t2 = b.split(Regex("""[^\p{L}\p{N}]+""")).filter { it.isNotBlank() }.toSet()
+    if (t1.isEmpty() || t2.isEmpty()) return 0.0
+    val inter = t1.intersect(t2).size.toDouble()
+    return inter / max(t1.size, t2.size).toDouble()
+}
+
+private fun anslayerMatchScore(query: String, candidate: String): Double {
+    val q = normalizeTitle(cleanAnslayerQuery(query))
+    val c = normalizeTitle(cleanAnslayerQuery(candidate))
+    if (q.isEmpty() || c.isEmpty()) return 0.0
+    if (q == c) return 1.0
+    if (q.length >= 3 && c.length >= 3 && (q.contains(c) || c.contains(q))) return 0.9
+    if (jaroWinkler(q, c) >= 0.85) return 0.85
+    if (anslayerTokenOverlap(q, c) >= 0.6) return 0.8
+    return 0.0
+}
 
 fun ansEncryptToken(seed: String): String {
     val sha1 = "44D8B79265DDBB9C887320F64521A76D72F6D7D4"
@@ -30,24 +115,54 @@ fun ansDecryptStreams(body: String): List<String> {
     return Regex(""""file"\s*:\s*"([^"]+)"""").findAll(json).map { it.groupValues[1].replace("\\/", "/") }.toList()
 }
 
-suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String, String>? {
-    val api = "https://anslayer.com/anime/public"
-    val cid = "android-app2"; val csec = "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd"
-    val jsonParam = urlEncode("{\"list_type\":\"anime_list\",\"anime_name\":\"$query\",\"limit\":30}")
+private suspend fun fetchAnslayerCandidates(api: String, cleanedQuery: String): List<Pair<String, String>> {
+    val cid = "android-app2"
+    val csec = "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd"
+    val jsonParam = urlEncode("{\"list_type\":\"anime_list\",\"anime_name\":\"$cleanedQuery\",\"limit\":30}")
     val searchBody = runCatching {
         httpClient.get("$api/animes/get-published-animes?json=$jsonParam") {
             header("Client-Id", cid); header("Client-Secret", csec)
             header("Accept", "application/json"); header("User-Agent", UA)
         }.bodyAsText()
     }.getOrNull().orEmpty()
-    if (searchBody.isBlank()) return null
+    if (searchBody.isBlank()) return emptyList()
     val ids = Regex(""""anime_id"\s*:\s*"?(\d+)"?""").findAll(searchBody).map { it.groupValues[1] }.toList()
     val names = Regex(""""anime_name"\s*:\s*"([^"]*)"""").findAll(searchBody).map { it.groupValues[1] }.toList()
-    val pairs = ids.zip(names)
-    val target = normTitle(query)
-    val id = pairs.firstOrNull { normTitle(it.second) == target }?.first
-        ?: pairs.firstOrNull { normTitle(it.second).contains(target) || target.contains(normTitle(it.second)) }?.first
+    return ids.zip(names)
+}
+
+suspend fun debugAnimeSlayerMatch(query: String): String {
+    val cleaned = cleanAnslayerQuery(query)
+    val base = resolveAnslayerBase()
+    val api = "$base/anime/public"
+    val pairs = if (cleaned.isBlank()) emptyList() else fetchAnslayerCandidates(api, cleaned)
+    val scored = pairs
+        .map { (id, name) -> Triple(id, name, anslayerMatchScore(cleaned, name)) }
+        .sortedByDescending { it.third }
+        .take(8)
+    val pickedId = scored.firstOrNull { it.third >= 0.8 }?.first
+    val topJson = scored.joinToString(",") { (_, name, score) ->
+        "{\"name\":\"${jsonEscape(name)}\",\"score\":$score}"
+    }
+    val pickedJson = pickedId?.let { "\"${jsonEscape(it)}\"" } ?: "null"
+    return "{\"query\":\"${jsonEscape(cleaned)}\",\"top\":[$topJson],\"pickedId\":$pickedJson}"
+}
+
+suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String, String>? {
+    val base = resolveAnslayerBase()
+    val api = "$base/anime/public"
+    val cid = "android-app2"; val csec = "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd"
+    val cleanedQuery = cleanAnslayerQuery(query)
+    val pairs = fetchAnslayerCandidates(api, cleanedQuery)
+    if (pairs.isEmpty()) return null
+
+    val id = pairs
+        .map { it to anslayerMatchScore(cleanedQuery, it.second) }
+        .filter { it.second >= 0.8 }
+        .maxByOrNull { it.second }
+        ?.first?.first
         ?: return null
+
     val detailsBody = runCatching {
         httpClient.get("$api/anime/get-anime-details?anime_id=$id&fetch_episodes=Yes&more_info=Yes") {
             header("Client-Id", cid); header("Client-Secret", csec)
@@ -91,12 +206,7 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
             if (best != null) return resultMap("anslayer", "video", sanitizeStreamUrl(best), "")
         } else {
             val n = Regex("[?&]n=([^&]+)").find(sUrl)?.groupValues?.get(1) ?: continue
-            for (mu in listOf(
-                "https://anslayer.com/la/public/api/f2?n=$n",
-                "https://anslayer.com/la/public/api/f?n=$n",
-                "https://a-reslayer.com/la/public/api/f?n=$n",
-                "https://a-reslayer.com/la/public/api/f2?n=$n"
-            )) {
+            for (mu in anslayerMirrorUrls(base, n)) {
                 val arr = runCatching { httpClient.get(mu) { header("User-Agent", UA) }.bodyAsText() }.getOrNull().orEmpty()
                 if (arr.isBlank() || arr == "[]") continue
                 val urls = Regex(""""(https?://[^"]+)"""").findAll(arr).map { it.groupValues[1].replace("\\/", "/") }.toList()
