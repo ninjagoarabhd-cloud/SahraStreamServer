@@ -4,13 +4,18 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import io.ktor.client.statement.request
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 
 private val ANSLAYER_SEEDS = listOf("https://anslayer.com", "https://a-reslayer.com")
 private const val ANSLAYER_BASE_TTL_MS = 10L * 60L * 1000L
+private const val ANSLAYER_ALIAS_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 
 @Volatile private var cachedAnslayerBase: String? = null
 @Volatile private var cachedAnslayerBaseTs: Long = 0L
+
+private val ANSLAYER_OVERRIDES: Map<String, String> = emptyMap()
+private val anslayerAliasCache = ConcurrentHashMap<String, Pair<String, Long>>()
 
 suspend fun resolveAnslayerBase(): String {
     val cached = cachedAnslayerBase
@@ -131,6 +136,65 @@ private suspend fun fetchAnslayerCandidates(api: String, cleanedQuery: String): 
     return ids.zip(names)
 }
 
+private fun parseAnslayerEpisodes(detailsBody: String): List<Pair<Int?, List<Pair<String, String>>>> {
+    val epIdMatches = Regex(""""episode_id"\s*:""").findAll(detailsBody).toList()
+    if (epIdMatches.isNotEmpty()) {
+        val byId = epIdMatches.mapIndexedNotNull { idx, match ->
+            val start = match.range.first
+            val end = if (idx + 1 < epIdMatches.size) epIdMatches[idx + 1].range.first else detailsBody.length
+            val chunk = detailsBody.substring(start, end)
+            val num = Regex(""""episode_number"\s*:\s*"?(\d+)"?""").find(chunk)?.groupValues?.get(1)?.toIntOrNull()
+                ?: return@mapIndexedNotNull null
+            val serverNames = Regex(""""episode_server_name"\s*:\s*"([^"]*)"""").findAll(chunk)
+                .map { it.groupValues[1] }.toList()
+            val serverUrls = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(chunk).map {
+                it.groupValues[1].replace("\\/", "/").replace("\\u0026", "&").replace("\\\\", "\\")
+            }.toList()
+            val pairs = serverNames.zip(serverUrls)
+            if (pairs.isEmpty()) null else (num as Int?) to pairs
+        }
+        if (byId.isNotEmpty()) return byId
+    }
+
+    val epPos = Regex(""""episode_number"\s*:\s*"?(\d+)"?""").findAll(detailsBody)
+        .map { it.range.first to it.groupValues[1].toIntOrNull() }.toList()
+    val serverPos = Regex(""""episode_server_name"\s*:\s*"([^"]*)"""").findAll(detailsBody)
+        .map { it.range.first to it.groupValues[1] }.toList()
+    val urlPos = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(detailsBody).map {
+        it.range.first to it.groupValues[1].replace("\\/", "/").replace("\\u0026", "&").replace("\\\\", "\\")
+    }.toList()
+    val servers = serverPos.zip(urlPos).map { (sp, up) -> sp.first to (sp.second to up.second) }
+    return epPos.mapIndexed { i, (pos, num) ->
+        val end = if (i + 1 < epPos.size) epPos[i + 1].first else detailsBody.length
+        num to servers.filter { it.first in pos until end }.map { it.second }
+    }.filter { it.second.isNotEmpty() }
+}
+
+private suspend fun probeAnslayerStreamUrl(url: String, sourceReferer: String): Pair<Boolean, String> {
+    val refererCandidates = listOf("", sourceReferer).distinct()
+    for (ref in refererCandidates) {
+        val headOk = runCatching {
+            val resp = httpClient.head(url) {
+                header("User-Agent", UA)
+                if (ref.isNotBlank()) header("Referer", ref)
+            }
+            resp.status.value == 200 || resp.status.value == 206
+        }.getOrDefault(false)
+        if (headOk) return true to ref
+
+        val getOk = runCatching {
+            val resp = httpClient.get(url) {
+                header("User-Agent", UA)
+                header("Range", "bytes=0-1")
+                if (ref.isNotBlank()) header("Referer", ref)
+            }
+            resp.status.value == 200 || resp.status.value == 206
+        }.getOrDefault(false)
+        if (getOk) return true to ref
+    }
+    return false to ""
+}
+
 suspend fun debugAnimeSlayerMatch(query: String): String {
     val cleaned = cleanAnslayerQuery(query)
     val base = resolveAnslayerBase()
@@ -153,15 +217,24 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
     val api = "$base/anime/public"
     val cid = "android-app2"; val csec = "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd"
     val cleanedQuery = cleanAnslayerQuery(query)
-    val pairs = fetchAnslayerCandidates(api, cleanedQuery)
-    if (pairs.isEmpty()) return null
+    val aliasKey = normalizeTitle(cleanedQuery)
+    val now = System.currentTimeMillis()
 
-    val id = pairs
-        .map { it to anslayerMatchScore(cleanedQuery, it.second) }
-        .filter { it.second >= 0.8 }
-        .maxByOrNull { it.second }
-        ?.first?.first
-        ?: return null
+    val overrideId = ANSLAYER_OVERRIDES[cleanedQuery] ?: ANSLAYER_OVERRIDES[aliasKey]
+    val cachedAliasId = anslayerAliasCache[aliasKey]?.let { (cachedId, ts) ->
+        if (now - ts < ANSLAYER_ALIAS_TTL_MS) cachedId else null
+    }
+
+    val id = overrideId ?: cachedAliasId ?: run {
+        val pairs = fetchAnslayerCandidates(api, cleanedQuery)
+        if (pairs.isEmpty()) return null
+        pairs
+            .map { it to anslayerMatchScore(cleanedQuery, it.second) }
+            .filter { it.second >= 0.8 }
+            .maxByOrNull { it.second }
+            ?.first?.first
+            ?: return null
+    }
 
     val detailsBody = runCatching {
         httpClient.get("$api/anime/get-anime-details?anime_id=$id&fetch_episodes=Yes&more_info=Yes") {
@@ -171,17 +244,9 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
     }.getOrNull().orEmpty()
     if (detailsBody.isBlank()) return null
 
-    val epPos = Regex(""""episode_number"\s*:\s*"?(\d+)"?""").findAll(detailsBody).map { it.range.first to it.groupValues[1].toIntOrNull() }.toList()
-    val serverPos = Regex(""""episode_server_name"\s*:\s*"([^"]*)"""").findAll(detailsBody).map { it.range.first to it.groupValues[1] }.toList()
-    val urlPos = Regex(""""episode_url"\s*:\s*"([^"]+)"""").findAll(detailsBody).map {
-        it.range.first to it.groupValues[1].replace("\\/", "/").replace("\\u0026", "&").replace("\\\\", "\\")
-    }.toList()
-    val servers = serverPos.zip(urlPos).map { (sp, up) -> sp.first to (sp.second to up.second) }
-    val episodes = epPos.mapIndexed { i, (pos, num) ->
-        val end = if (i + 1 < epPos.size) epPos[i + 1].first else detailsBody.length
-        num to servers.filter { it.first in pos until end }.map { it.second }
-    }.filter { it.second.isNotEmpty() }
-    val firstEp = (episodes.firstOrNull { it.first == episode } ?: episodes.firstOrNull())?.second ?: return null
+    val episodes = parseAnslayerEpisodes(detailsBody)
+    val firstEp = (if (episode != null) episodes.firstOrNull { it.first == episode } else episodes.firstOrNull())
+        ?.second ?: return null
 
     for ((sName, sUrl) in firstEp.sortedByDescending { it.first == "cdn" }) {
         if (sName == "cdn" || sUrl.contains("vq.php") || sUrl.contains("v-qs.php")) {
@@ -201,9 +266,19 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
                 }.bodyAsText()
             }.getOrNull().orEmpty()
             val files = runCatching { ansDecryptStreams(respBody) }.getOrNull().orEmpty()
-            val best = files.firstOrNull { it.contains("hh.mp4") || it.contains("/h.mp4") }
-                ?: files.firstOrNull { it.contains("s.mp4") } ?: files.firstOrNull()
-            if (best != null) return resultMap("anslayer", "video", sanitizeStreamUrl(best), "")
+            val ordered = (
+                files.filter { it.contains("hh.mp4") || it.contains("/h.mp4") } +
+                    files.filter { it.contains("s.mp4") } +
+                    files
+                ).map { sanitizeStreamUrl(it) }.distinct().take(4)
+
+            for (cand in ordered) {
+                val (ok, ref) = probeAnslayerStreamUrl(cand, "$base/")
+                if (ok) {
+                    if (aliasKey.isNotBlank()) anslayerAliasCache[aliasKey] = id to System.currentTimeMillis()
+                    return resultMap("anslayer", "video", cand, ref)
+                }
+            }
         } else {
             val n = Regex("[?&]n=([^&]+)").find(sUrl)?.groupValues?.get(1) ?: continue
             for (mu in anslayerMirrorUrls(base, n)) {
@@ -211,6 +286,7 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
                 if (arr.isBlank() || arr == "[]") continue
                 val urls = Regex(""""(https?://[^"]+)"""").findAll(arr).map { it.groupValues[1].replace("\\/", "/") }.toList()
                 for (u in urls) resolveStaticHost(u, mu, "anslayer")?.let { res ->
+                    if (aliasKey.isNotBlank()) anslayerAliasCache[aliasKey] = id to System.currentTimeMillis()
                     return res.toMutableMap().apply { this["url"] = sanitizeStreamUrl(this["url"].orEmpty()) }
                 }
             }
