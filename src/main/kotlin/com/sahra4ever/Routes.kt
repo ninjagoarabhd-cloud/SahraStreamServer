@@ -202,6 +202,19 @@ fun Routing.registerApiRoutes() {
         }
     }
 
+    get("/api/debug-anslayer-match") {
+        val name = call.request.queryParameters["name"].orEmpty()
+        if (name.isBlank()) {
+            call.respondText("{\"error\":\"MISSING_NAME\"}", ContentType.Application.Json)
+            return@get
+        }
+        try {
+            call.respondText(debugAnimeSlayerMatch(name), ContentType.Application.Json)
+        } catch (e: Exception) {
+            call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+        }
+    }
+
     get("/api/debug-anslayer") {
         val name = call.request.queryParameters["name"] ?: "Naruto"
         val api = "https://anslayer.com/anime/public"
