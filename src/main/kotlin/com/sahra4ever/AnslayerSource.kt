@@ -416,7 +416,7 @@ private suspend fun buildAnslayerBridgeForQuery(
     val pairs = fetchAnslayerCandidates(api, searchQuery)
     val primaryId = overrideId ?: pairs
         .map { it to anslayerMatchScore(searchQuery, it.second) }
-        .filter { it.second >= 0.8 }
+        .filter { it.second >= 0.85 }
         .maxByOrNull { it.second }
         ?.first?.first
         ?: return null
@@ -432,8 +432,8 @@ private suspend fun buildAnslayerBridgeForQuery(
             if (isMovieOrFilm(candName)) continue
             val score = anslayerMatchScore(searchQuery, candName)
             val candNorm = normalizeTitle(cleanAnslayerQuery(candName))
-            val prefixPass = score >= 0.9 || candNorm.startsWith(baseNorm) || candNorm.startsWith(queryNorm)
-            if (score >= 0.8 && prefixPass) {
+            val prefixPass = candNorm.startsWith(baseNorm) || candNorm.startsWith(queryNorm)
+            if (prefixPass && score >= 0.6) {
                 add(candId to candName)
             }
         }
@@ -451,8 +451,10 @@ private suspend fun buildAnslayerBridgeForQuery(
     if (entriesWithMeta.isEmpty()) return null
 
     val tmdbSeasons = if (entriesWithMeta.size > 1) tmdbSeasonsProvider() else emptyList()
-    val ordered = orderSiblingsWithTmdb(entriesWithMeta, primaryId, tmdbSeasons)
-
+    val safeEntries = entriesWithMeta.filter {
+        it.id == primaryId || normalizeTitle(cleanAnslayerQuery(it.name)).startsWith(baseNorm)
+    }
+    val ordered = orderSiblingsWithTmdb(safeEntries, primaryId, tmdbSeasons)
     val bridge = AnslayerSeriesBridge(ordered, now)
     if (cacheKey.isNotBlank()) anslayerBridgeCache[cacheKey] = bridge
     return bridge to detailsMemo
