@@ -22,9 +22,10 @@ val httpClient = HttpClient(OkHttp) {
         config {
             followRedirects(true)
             retryOnConnectionFailure(true)
-            connectTimeout(15, TimeUnit.SECONDS)
-            readTimeout(40, TimeUnit.SECONDS)
-            writeTimeout(20, TimeUnit.SECONDS)
+            connectTimeout(4, TimeUnit.SECONDS)
+            readTimeout(12, TimeUnit.SECONDS)
+            writeTimeout(12, TimeUnit.SECONDS)
+            callTimeout(12, TimeUnit.SECONDS)
         }
     }
     install(DefaultRequest) {
