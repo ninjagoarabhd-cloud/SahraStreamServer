@@ -4,6 +4,7 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.server.application.*
+import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.coroutines.sync.withPermit
@@ -13,6 +14,14 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Base64
+
+private suspend fun respondWithResolveHeaders(call: ApplicationCall, outcome: ResolveOutcome) {
+    call.response.header("X-Cache", outcome.cacheStatus)
+    call.response.header("X-Cache-Age", outcome.cacheAgeSec.toString())
+    call.response.header("X-Upstream-Ms", outcome.upstreamMs.toString())
+    println("[RESOLVE] path=${call.request.local.uri} cache=${outcome.cacheStatus} age=${outcome.cacheAgeSec}s upstream=${outcome.upstreamMs}ms")
+    call.respondText(outcome.json, ContentType.Application.Json)
+}
 
 fun Routing.registerApiRoutes() {
     registerTitleMatchRoute()
@@ -25,6 +34,18 @@ fun Routing.registerApiRoutes() {
         } catch (e: Exception) {
             call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
         }
+    }
+
+    get("/api/debug-cache") {
+        ensureCacheSweeperStarted()
+        val (bridgeSize, aliasSize) = anslayerCacheSizes()
+        val json = "{" +
+            "\"sizes\":{\"watchCache\":${watchCache.size},\"negativeCache\":${negativeCache.size},\"bridge\":$bridgeSize,\"alias\":$aliasSize}," +
+            "\"lastSweep\":$lastSweepTs," +
+            "\"removedTotal\":${removedTotal.get()}," +
+            "\"staleFallbacks\":${staleFallbacks.get()}" +
+            "}"
+        call.respondText(json, ContentType.Application.Json)
     }
 
     get("/api/debug-arabseed-eps") {
@@ -758,7 +779,7 @@ fun Routing.registerApiRoutes() {
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
         val key = "mycima|$name|ep=${ep ?: 1}"
         try {
-            val json = singleFlightResolve(
+            val outcome = singleFlightResolve(
                 key = key,
                 statSource = "mycima",
                 refresh = refresh,
@@ -770,7 +791,7 @@ fun Routing.registerApiRoutes() {
                     "{\"success\":true,\"source\":\"mycima\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
                 }
             }
-            call.respondText(json, ContentType.Application.Json)
+            respondWithResolveHeaders(call, outcome)
         } catch (e: Exception) {
             call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
         }
@@ -780,16 +801,18 @@ fun Routing.registerApiRoutes() {
         val name = call.request.queryParameters["name"] ?: "Naruto"
         val ep = call.request.queryParameters["episode"]?.toIntOrNull()
         val season = call.request.queryParameters["season"]?.toIntOrNull()
+        val seasonCounts = call.request.queryParameters["counts"]
+            ?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.filter { it > 0 }.orEmpty()
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
         val key = "anslayer|$name|s=${season ?: 1}|ep=${ep ?: 1}"
         try {
-            val json = singleFlightResolve(
+            val outcome = singleFlightResolve(
                 key = key,
                 statSource = "anslayer",
                 refresh = refresh,
                 failureJson = "{\"success\":false,\"error\":\"ANSLAYER_NO_LINK\"}"
             ) {
-                val r = semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep, season) }
+                val r = semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep, season, seasonCounts) }
                 if (r == null) null else {
                     val kind = r["kind"] ?: "video"
                     val altsJson = r["alts"]
@@ -797,7 +820,7 @@ fun Routing.registerApiRoutes() {
                     "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"$altsPart}" to kind
                 }
             }
-            call.respondText(json, ContentType.Application.Json)
+            respondWithResolveHeaders(call, outcome)
         } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
     }
 
@@ -807,7 +830,7 @@ fun Routing.registerApiRoutes() {
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
         val key = "qisat|$name|ep=${ep ?: 1}"
         try {
-            val json = singleFlightResolve(
+            val outcome = singleFlightResolve(
                 key = key,
                 statSource = "qisat",
                 refresh = refresh,
@@ -819,7 +842,7 @@ fun Routing.registerApiRoutes() {
                     "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
                 }
             }
-            call.respondText(json, ContentType.Application.Json)
+            respondWithResolveHeaders(call, outcome)
         } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
     }
 
@@ -827,16 +850,18 @@ fun Routing.registerApiRoutes() {
         val name = call.request.queryParameters["name"] ?: "Naruto"
         val ep = call.request.queryParameters["episode"]?.toIntOrNull()
         val season = call.request.queryParameters["season"]?.toIntOrNull()
+        val seasonCounts = call.request.queryParameters["counts"]
+            ?.split(",")?.mapNotNull { it.trim().toIntOrNull() }?.filter { it > 0 }.orEmpty()
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
         val key = "anime|$name|s=${season ?: 1}|ep=${ep ?: 1}"
         try {
-            val json = singleFlightResolve(
+            val outcome = singleFlightResolve(
                 key = key,
                 statSource = "anslayer",
                 refresh = refresh,
                 failureJson = "{\"success\":false,\"error\":\"ANIME_NO_LINK\"}"
             ) {
-                val r = try { semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep, season) } } catch (_: Exception) { null }
+                val r = try { semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep, season, seasonCounts) } } catch (_: Exception) { null }
                 if (r == null) null else {
                     val kind = r["kind"] ?: "video"
                     val altsJson = r["alts"]
@@ -844,7 +869,7 @@ fun Routing.registerApiRoutes() {
                     "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"$altsPart}" to kind
                 }
             }
-            call.respondText(json, ContentType.Application.Json)
+            respondWithResolveHeaders(call, outcome)
         } catch (e: Exception) {
             call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
         }
@@ -856,7 +881,7 @@ fun Routing.registerApiRoutes() {
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
         val key = "turkish|$name|ep=${ep ?: 1}"
         try {
-            val json = singleFlightResolve(
+            val outcome = singleFlightResolve(
                 key = key,
                 statSource = "qisat",
                 refresh = refresh,
@@ -868,7 +893,7 @@ fun Routing.registerApiRoutes() {
                     "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
                 }
             }
-            call.respondText(json, ContentType.Application.Json)
+            respondWithResolveHeaders(call, outcome)
         } catch (e: Exception) { call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json) }
     }
 
@@ -915,7 +940,7 @@ fun Routing.registerApiRoutes() {
         val statSource = if (force == "mycima") "mycima" else "arabseed"
 
         try {
-            val outJson = singleFlightResolve(
+            val outcome = singleFlightResolve(
                 key = cacheKey,
                 statSource = statSource,
                 refresh = refresh,
@@ -1047,7 +1072,7 @@ fun Routing.registerApiRoutes() {
                     if (myJson != null) myJson to "m3u8" else null
                 }
             }
-            call.respondText(outJson, ContentType.Application.Json)
+            respondWithResolveHeaders(call, outcome)
         } catch (e: Exception) {
             call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
         }
