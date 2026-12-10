@@ -779,8 +779,9 @@ fun Routing.registerApiRoutes() {
     get("/api/anslayer") {
         val name = call.request.queryParameters["name"] ?: "Naruto"
         val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+        val season = call.request.queryParameters["season"]?.toIntOrNull()
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
-        val key = "anslayer|$name|ep=${ep ?: 1}"
+        val key = "anslayer|$name|s=${season ?: 1}|ep=${ep ?: 1}"
         try {
             val json = singleFlightResolve(
                 key = key,
@@ -788,10 +789,12 @@ fun Routing.registerApiRoutes() {
                 refresh = refresh,
                 failureJson = "{\"success\":false,\"error\":\"ANSLAYER_NO_LINK\"}"
             ) {
-                val r = semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep) }
+                val r = semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep, season) }
                 if (r == null) null else {
                     val kind = r["kind"] ?: "video"
-                    "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
+                    val altsJson = r["alts"]
+                    val altsPart = if (!altsJson.isNullOrBlank() && altsJson != "[]") ",\"alts\":$altsJson" else ""
+                    "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"$altsPart}" to kind
                 }
             }
             call.respondText(json, ContentType.Application.Json)
@@ -823,8 +826,9 @@ fun Routing.registerApiRoutes() {
     get("/api/anime") {
         val name = call.request.queryParameters["name"] ?: "Naruto"
         val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+        val season = call.request.queryParameters["season"]?.toIntOrNull()
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
-        val key = "anime|$name|ep=${ep ?: 1}"
+        val key = "anime|$name|s=${season ?: 1}|ep=${ep ?: 1}"
         try {
             val json = singleFlightResolve(
                 key = key,
@@ -832,10 +836,12 @@ fun Routing.registerApiRoutes() {
                 refresh = refresh,
                 failureJson = "{\"success\":false,\"error\":\"ANIME_NO_LINK\"}"
             ) {
-                val r = try { semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep) } } catch (_: Exception) { null }
+                val r = try { semaphoreFor("anslayer").withPermit { resolveAnimeSlayer(name, ep, season) } } catch (_: Exception) { null }
                 if (r == null) null else {
                     val kind = r["kind"] ?: "video"
-                    "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
+                    val altsJson = r["alts"]
+                    val altsPart = if (!altsJson.isNullOrBlank() && altsJson != "[]") ",\"alts\":$altsJson" else ""
+                    "{\"success\":true,\"source\":\"${r["source"]}\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"$altsPart}" to kind
                 }
             }
             call.respondText(json, ContentType.Application.Json)
