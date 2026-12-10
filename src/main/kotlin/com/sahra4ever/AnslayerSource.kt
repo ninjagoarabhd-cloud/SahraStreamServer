@@ -15,7 +15,21 @@ private const val ANSLAYER_ALIAS_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 @Volatile private var cachedAnslayerBaseTs: Long = 0L
 
 private val ANSLAYER_OVERRIDES: Map<String, String> = emptyMap()
-private val anslayerAliasCache = ConcurrentHashMap<String, Pair<String, Long>>()
+private val ANSLAYER_SEASON_OVERRIDES: Map<String, List<String>> = emptyMap()
+
+private data class AnslayerSeasonEntry(
+    val id: String,
+    val name: String,
+    val maxEpisode: Int,
+    val minEpisodeId: Long
+)
+
+private data class AnslayerSeriesBridge(
+    val orderedEntries: List<AnslayerSeasonEntry>,
+    val ts: Long
+)
+
+private val anslayerBridgeCache = ConcurrentHashMap<String, AnslayerSeriesBridge>()
 
 suspend fun resolveAnslayerBase(): String {
     val cached = cachedAnslayerBase
@@ -136,6 +150,19 @@ private suspend fun fetchAnslayerCandidates(api: String, cleanedQuery: String): 
     return ids.zip(names)
 }
 
+private suspend fun fetchAnslayerDetails(api: String, cid: String, csec: String, id: String): String =
+    runCatching {
+        httpClient.get("$api/anime/get-anime-details?anime_id=$id&fetch_episodes=Yes&more_info=Yes") {
+            header("Client-Id", cid); header("Client-Secret", csec)
+            header("Accept", "application/json"); header("User-Agent", UA)
+        }.bodyAsText()
+    }.getOrNull().orEmpty()
+
+private fun extractMinEpisodeId(detailsBody: String): Long =
+    Regex(""""episode_id"\s*:\s*"?(\d+)"?""").findAll(detailsBody)
+        .mapNotNull { it.groupValues[1].toLongOrNull() }
+        .minOrNull() ?: Long.MAX_VALUE
+
 private fun parseAnslayerEpisodes(detailsBody: String): List<Pair<Int?, List<Pair<String, String>>>> {
     val epIdMatches = Regex(""""episode_id"\s*:""").findAll(detailsBody).toList()
     if (epIdMatches.isNotEmpty()) {
@@ -170,29 +197,79 @@ private fun parseAnslayerEpisodes(detailsBody: String): List<Pair<Int?, List<Pai
     }.filter { it.second.isNotEmpty() }
 }
 
-private suspend fun probeAnslayerStreamUrl(url: String, sourceReferer: String): Pair<Boolean, String> {
-    val refererCandidates = listOf("", sourceReferer).distinct()
-    for (ref in refererCandidates) {
-        val headOk = runCatching {
-            val resp = httpClient.head(url) {
-                header("User-Agent", UA)
-                if (ref.isNotBlank()) header("Referer", ref)
-            }
-            resp.status.value == 200 || resp.status.value == 206
-        }.getOrDefault(false)
-        if (headOk) return true to ref
+private fun isMovieOrFilm(name: String): Boolean =
+    name.contains("movie", ignoreCase = true) ||
+        name.contains("film", ignoreCase = true) ||
+        name.contains("فيلم")
 
-        val getOk = runCatching {
-            val resp = httpClient.get(url) {
-                header("User-Agent", UA)
-                header("Range", "bytes=0-1")
-                if (ref.isNotBlank()) header("Referer", ref)
-            }
-            resp.status.value == 200 || resp.status.value == 206
-        }.getOrDefault(false)
-        if (getOk) return true to ref
+private suspend fun resolveAnslayerBridge(
+    api: String,
+    cid: String,
+    csec: String,
+    cleanedQuery: String,
+    aliasKey: String
+): Pair<AnslayerSeriesBridge, Map<String, String>>? {
+    val now = System.currentTimeMillis()
+    val detailsMemo = mutableMapOf<String, String>()
+
+    val overrideSeasonIds = ANSLAYER_SEASON_OVERRIDES[cleanedQuery] ?: ANSLAYER_SEASON_OVERRIDES[aliasKey]
+    if (!overrideSeasonIds.isNullOrEmpty()) {
+        val entries = overrideSeasonIds.map { sid ->
+            val dBody = fetchAnslayerDetails(api, cid, csec, sid).also { if (it.isNotBlank()) detailsMemo[sid] = it }
+            val maxEp = if (dBody.isNotBlank()) parseAnslayerEpisodes(dBody).mapNotNull { it.first }.maxOrNull() ?: 0 else 0
+            val minEpId = if (dBody.isNotBlank()) extractMinEpisodeId(dBody) else Long.MAX_VALUE
+            AnslayerSeasonEntry(sid, cleanedQuery, maxEp, minEpId)
+        }
+        val bridge = AnslayerSeriesBridge(entries, now)
+        if (aliasKey.isNotBlank()) anslayerBridgeCache[aliasKey] = bridge
+        return bridge to detailsMemo
     }
-    return false to ""
+
+    anslayerBridgeCache[aliasKey]?.let { cached ->
+        if (now - cached.ts < ANSLAYER_ALIAS_TTL_MS && cached.orderedEntries.isNotEmpty()) {
+            return cached to detailsMemo
+        }
+    }
+
+    val overrideId = ANSLAYER_OVERRIDES[cleanedQuery] ?: ANSLAYER_OVERRIDES[aliasKey]
+    val pairs = fetchAnslayerCandidates(api, cleanedQuery)
+    val primaryId = overrideId ?: pairs
+        .map { it to anslayerMatchScore(cleanedQuery, it.second) }
+        .filter { it.second >= 0.8 }
+        .maxByOrNull { it.second }
+        ?.first?.first
+        ?: return null
+
+    val siblingPairs = buildList {
+        val primaryName = pairs.firstOrNull { it.first == primaryId }?.second ?: cleanedQuery
+        add(primaryId to primaryName)
+        for ((candId, candName) in pairs) {
+            if (candId == primaryId) continue
+            if (isMovieOrFilm(candName)) continue
+            if (anslayerMatchScore(cleanedQuery, candName) >= 0.85) {
+                add(candId to candName)
+            }
+        }
+    }.distinctBy { it.first }
+
+    val entriesWithMeta = siblingPairs.mapNotNull { (sibId, sibName) ->
+        val dBody = fetchAnslayerDetails(api, cid, csec, sibId)
+        if (dBody.isBlank()) return@mapNotNull null
+        detailsMemo[sibId] = dBody
+        val eps = parseAnslayerEpisodes(dBody)
+        val maxEp = eps.mapNotNull { it.first }.maxOrNull() ?: 0
+        val minEpId = extractMinEpisodeId(dBody)
+        AnslayerSeasonEntry(sibId, sibName, maxEp, minEpId)
+    }
+    if (entriesWithMeta.isEmpty()) return null
+
+    val primaryEntry = entriesWithMeta.firstOrNull { it.id == primaryId }
+    val otherEntries = entriesWithMeta.filter { it.id != primaryId }.sortedBy { it.minEpisodeId }
+    val ordered = if (primaryEntry != null) listOf(primaryEntry) + otherEntries else otherEntries
+
+    val bridge = AnslayerSeriesBridge(ordered, now)
+    if (aliasKey.isNotBlank()) anslayerBridgeCache[aliasKey] = bridge
+    return bridge to detailsMemo
 }
 
 suspend fun debugAnimeSlayerMatch(query: String): String {
@@ -212,40 +289,50 @@ suspend fun debugAnimeSlayerMatch(query: String): String {
     return "{\"query\":\"${jsonEscape(cleaned)}\",\"top\":[$topJson],\"pickedId\":$pickedJson}"
 }
 
-suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String, String>? {
+suspend fun resolveAnimeSlayer(query: String, episode: Int? = null, season: Int? = null): Map<String, String>? {
     val base = resolveAnslayerBase()
     val api = "$base/anime/public"
     val cid = "android-app2"; val csec = "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd"
     val cleanedQuery = cleanAnslayerQuery(query)
     val aliasKey = normalizeTitle(cleanedQuery)
-    val now = System.currentTimeMillis()
 
-    val overrideId = ANSLAYER_OVERRIDES[cleanedQuery] ?: ANSLAYER_OVERRIDES[aliasKey]
-    val cachedAliasId = anslayerAliasCache[aliasKey]?.let { (cachedId, ts) ->
-        if (now - ts < ANSLAYER_ALIAS_TTL_MS) cachedId else null
+    val (bridge, detailsMemo) = resolveAnslayerBridge(api, cid, csec, cleanedQuery, aliasKey) ?: return null
+    val ordered = bridge.orderedEntries
+    if (ordered.isEmpty()) return null
+
+    val reqSeason = (season ?: 1).coerceAtLeast(1)
+    val reqEp = episode ?: 1
+    val primaryCount = ordered.first().maxEpisode
+
+    val targetEntry: AnslayerSeasonEntry?
+    val localEp: Int
+    if (reqSeason == 1 && primaryCount > 0 && reqEp > primaryCount) {
+        var remaining = reqEp
+        var picked: AnslayerSeasonEntry? = null
+        var pickedEp = reqEp
+        for (entry in ordered) {
+            if (entry.maxEpisode <= 0) continue
+            if (remaining <= entry.maxEpisode) {
+                picked = entry
+                pickedEp = remaining
+                break
+            }
+            remaining -= entry.maxEpisode
+        }
+        targetEntry = picked
+        localEp = pickedEp
+    } else {
+        targetEntry = ordered.getOrNull(reqSeason - 1)
+        localEp = reqEp
     }
 
-    val id = overrideId ?: cachedAliasId ?: run {
-        val pairs = fetchAnslayerCandidates(api, cleanedQuery)
-        if (pairs.isEmpty()) return null
-        pairs
-            .map { it to anslayerMatchScore(cleanedQuery, it.second) }
-            .filter { it.second >= 0.8 }
-            .maxByOrNull { it.second }
-            ?.first?.first
-            ?: return null
-    }
+    if (targetEntry == null) return null
 
-    val detailsBody = runCatching {
-        httpClient.get("$api/anime/get-anime-details?anime_id=$id&fetch_episodes=Yes&more_info=Yes") {
-            header("Client-Id", cid); header("Client-Secret", csec)
-            header("Accept", "application/json"); header("User-Agent", UA)
-        }.bodyAsText()
-    }.getOrNull().orEmpty()
+    val detailsBody = detailsMemo[targetEntry.id] ?: fetchAnslayerDetails(api, cid, csec, targetEntry.id)
     if (detailsBody.isBlank()) return null
 
     val episodes = parseAnslayerEpisodes(detailsBody)
-    val firstEp = (if (episode != null) episodes.firstOrNull { it.first == episode } else episodes.firstOrNull())
+    val firstEp = (if (episode != null) episodes.firstOrNull { it.first == localEp } else episodes.firstOrNull())
         ?.second ?: return null
 
     for ((sName, sUrl) in firstEp.sortedByDescending { it.first == "cdn" }) {
@@ -266,17 +353,17 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
                 }.bodyAsText()
             }.getOrNull().orEmpty()
             val files = runCatching { ansDecryptStreams(respBody) }.getOrNull().orEmpty()
-            val ordered = (
+            val orderedFiles = (
                 files.filter { it.contains("hh.mp4") || it.contains("/h.mp4") } +
                     files.filter { it.contains("s.mp4") } +
                     files
-                ).map { sanitizeStreamUrl(it) }.distinct().take(4)
+                ).map { sanitizeStreamUrl(it) }.filter { it.isNotBlank() }.distinct().take(4)
 
-            for (cand in ordered) {
-                val (ok, ref) = probeAnslayerStreamUrl(cand, "$base/")
-                if (ok) {
-                    if (aliasKey.isNotBlank()) anslayerAliasCache[aliasKey] = id to System.currentTimeMillis()
-                    return resultMap("anslayer", "video", cand, ref)
+            if (orderedFiles.isNotEmpty()) {
+                val alts = orderedFiles.drop(1)
+                val altsJson = "[" + alts.joinToString(",") { "\"${jsonEscape(it)}\"" } + "]"
+                return resultMap("anslayer", "video", orderedFiles.first(), "").toMutableMap().apply {
+                    this["alts"] = altsJson
                 }
             }
         } else {
@@ -286,7 +373,6 @@ suspend fun resolveAnimeSlayer(query: String, episode: Int? = null): Map<String,
                 if (arr.isBlank() || arr == "[]") continue
                 val urls = Regex(""""(https?://[^"]+)"""").findAll(arr).map { it.groupValues[1].replace("\\/", "/") }.toList()
                 for (u in urls) resolveStaticHost(u, mu, "anslayer")?.let { res ->
-                    if (aliasKey.isNotBlank()) anslayerAliasCache[aliasKey] = id to System.currentTimeMillis()
                     return res.toMutableMap().apply { this["url"] = sanitizeStreamUrl(this["url"].orEmpty()) }
                 }
             }
