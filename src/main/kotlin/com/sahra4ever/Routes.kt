@@ -187,7 +187,7 @@ fun Routing.registerApiRoutes() {
                 .map { absUrl(target, it.attr("href")) }.distinct().firstOrNull { it != target && !it.contains("/tvshows/") }
             if (epUrl == null) { call.respondText("{\"error\":\"NO_EPISODE_LINK\"}", ContentType.Application.Json); return@get }
 
-            val epResp = httpClient.get(epUrl) { header("User-Agent", UA); header("Referer", target) }
+            val epResp = scrapeClient.get(epUrl) { header("User-Agent", UA); header("Referer", target) }
             val epHtml = epResp.bodyAsText()
             val epStatus = epResp.status.value
             val epDoc = Jsoup.parse(epHtml, epUrl)
@@ -214,7 +214,7 @@ fun Routing.registerApiRoutes() {
                 } else if (post.isNotEmpty()) builtEmbeds.add(themeEmbedBase.trimEnd('/') + "/embed/" + post + "/")
             }
             val probeUrl = builtEmbeds.firstOrNull() ?: seeUrl
-            val embResp = runCatching { httpClient.get(probeUrl) { header("User-Agent", UA); header("Referer", epUrl) } }.getOrNull()
+            val embResp = runCatching { scrapeClient.get(probeUrl) { header("User-Agent", UA); header("Referer", epUrl) } }.getOrNull()
             val embStatus = embResp?.status?.value ?: -1
             val embHtml = embResp?.bodyAsText().orEmpty()
             val embIframes = Jsoup.parse(embHtml, probeUrl).select("iframe[src]").map { it.absUrl("src") }.take(8)
@@ -477,7 +477,7 @@ fun Routing.registerApiRoutes() {
         val results = mutableListOf<String>()
         for (g in MYCIMA_GATEWAYS) {
             try {
-                val resp = httpClient.get("$g/") {
+                val resp = scrapeClient.get("$g/") {
                     header("User-Agent", UA)
                     header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 }
@@ -556,7 +556,7 @@ fun Routing.registerApiRoutes() {
                     if (!firstId.isNullOrBlank()) {
                         try {
                             val ajaxUrl = "$base/wp-admin/admin-ajax.php"
-                            val ajaxResp = httpClient.post(ajaxUrl) {
+                            val ajaxResp = scrapeClient.post(ajaxUrl) {
                                 header("Referer", movieUrl)
                                 header("X-Requested-With", "XMLHttpRequest")
                                 header("Content-Type", "application/x-www-form-urlencoded")
@@ -659,7 +659,7 @@ fun Routing.registerApiRoutes() {
             val results = mutableListOf<String>()
             for (u in candidates) {
                 try {
-                    val resp = httpClient.get(u) { header("User-Agent", UA) }
+                    val resp = scrapeClient.get(u) { header("User-Agent", UA) }
                     val body = resp.bodyAsText()
                     val low = body.lowercase()
                     val isRss = low.contains("<rss") || low.contains("<item") || low.contains("<feed")
@@ -751,7 +751,7 @@ fun Routing.registerApiRoutes() {
 
             val ajaxTest = if (dataIds.isNotEmpty()) {
                 try {
-                    val resp = httpClient.post("$base/wp-admin/admin-ajax.php") {
+                    val resp = scrapeClient.post("$base/wp-admin/admin-ajax.php") {
                         header("Referer", movie.second)
                         header("X-Requested-With", "XMLHttpRequest")
                         header("Content-Type", "application/x-www-form-urlencoded")
@@ -917,7 +917,7 @@ fun Routing.registerApiRoutes() {
         try {
             val base = resolveFinalBase()
             val searchUrl = "$base/?s=" + name.trim().replace(" ", "+")
-            val resp = httpClient.get(searchUrl) {
+            val resp = scrapeClient.get(searchUrl) {
                 header("User-Agent", UA)
                 header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
                 header("Referer", "$base/")
@@ -953,6 +953,7 @@ fun Routing.registerApiRoutes() {
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
         val cacheKey = (if (force == null) name else "$name@$force") + "|s=" + (season ?: 1) + "|ep=" + (ep ?: 1)
         val statSource = if (force == "mycima") "mycima" else "arabseed"
+        var lastStage = if (force == "mycima") "mycima-base" else "search"
 
         try {
             val outcome = singleFlightResolve(
@@ -963,6 +964,7 @@ fun Routing.registerApiRoutes() {
             ) {
                 val arabJson: String? = if (force == "mycima") null else try {
                     semaphoreFor("arabseed").withPermit {
+                        lastStage = "search"
                         val base = resolveFinalBase()
                         val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
                         val allCands = Jsoup.parse(searchHtml, base).select("a[href]").mapNotNull { a ->
@@ -993,6 +995,7 @@ fun Routing.registerApiRoutes() {
                         val current = movieUrl
                         if (current != null && ep != null) {
                             runCatching {
+                                lastStage = "series"
                                 val epHtml = fetchHtml(current, "$base/")
                                 val sDoc = Jsoup.parse(epHtml, current)
                                 val seasonEls = sDoc.select("li.season-item[data-season]")
@@ -1011,9 +1014,10 @@ fun Routing.registerApiRoutes() {
                                         ?: Regex("""action["']?\s*[:=]\s*["']([A-Za-z0-9_-]*episodes[A-Za-z0-9_-]*)["']""", RegexOption.IGNORE_CASE)
                                             .find(epHtml)?.groupValues?.get(1)
                                     if (!seasonId.isNullOrBlank() && !ajaxAction.isNullOrBlank()) {
+                                        lastStage = "ajax"
                                         for (page in 1..15) {
                                             val ajaxBody = runCatching {
-                                                httpClient.post("$base/wp-admin/admin-ajax.php") {
+                                                scrapeClient.post("$base/wp-admin/admin-ajax.php") {
                                                     header("Referer", current)
                                                     header("X-Requested-With", "XMLHttpRequest")
                                                     header("Content-Type", "application/x-www-form-urlencoded")
@@ -1053,6 +1057,7 @@ fun Routing.registerApiRoutes() {
                         }
                         val finalUrl = movieUrl
                         if (finalUrl == null) null else {
+                            lastStage = "watch"
                             val guess = finalUrl.trimEnd('/') + "/watch"
                             var watchUrl = guess
                             var watchDoc: Document? = try {
@@ -1066,6 +1071,7 @@ fun Routing.registerApiRoutes() {
                             }
                             val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
                             if (playUrl == null) null else {
+                                lastStage = "play"
                                 val altServers = watchDoc.select("#watch li[data-link]").mapNotNull { it.attr("data-link").takeIf { s -> s.isNotBlank() } }
                                 "{\"success\":true,\"source\":\"arabseed\",\"kind\":\"play\",\"base\":\"" + jsonEscape(base) + "\",\"playUrl\":\"" + jsonEscape(playUrl) + "\",\"referer\":\"https://govid.live/\",\"altServers\":[" +
                                     altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
@@ -1078,18 +1084,35 @@ fun Routing.registerApiRoutes() {
                     arabJson to "play"
                 } else {
                     val myJson: String? = if (force == "arabseed") null else try {
+                        lastStage = "mycima-base"
                         semaphoreFor("mycima").withPermit {
                             val r = resolveMyCima(name, ep)
                             if (r == null) null else
                                 "{\"success\":true,\"source\":\"mycima\",\"kind\":\"m3u8\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}"
                         }
-                    } catch (_: Exception) { null }
+                    } catch (e: Exception) {
+                        val msg = e.message.orEmpty().lowercase()
+                        lastStage = when {
+                            msg.contains("rss") || msg.contains("feed") -> "mycima-rss"
+                            msg.contains("embed") || msg.contains("iframe") -> "mycima-embed"
+                            else -> "mycima-base"
+                        }
+                        null
+                    }
                     if (myJson != null) myJson to "m3u8" else null
                 }
             }
-            respondWithResolveHeaders(call, outcome)
+            val finalOutcome = if (!outcome.json.contains("\"success\":true") && !outcome.json.contains("\"stage\"")) {
+                outcome.copy(json = "{\"success\":false,\"error\":\"ALL_SOURCES_FAILED\",\"stage\":\"${jsonEscape(lastStage)}\"}")
+            } else {
+                outcome
+            }
+            respondWithResolveHeaders(call, finalOutcome)
         } catch (e: Exception) {
-            call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+            call.respondText(
+                "{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\",\"stage\":\"${jsonEscape(lastStage)}\"}",
+                ContentType.Application.Json
+            )
         }
     }
 
@@ -1122,7 +1145,7 @@ fun Routing.registerApiRoutes() {
             val hex = Regex("""const\s+Mohix\s*=\s*"([0-9a-fA-F]+)"""").find(eHtml)?.groupValues?.get(1)
             if (hex == null) { call.respondText("{\"step\":\"e\",\"error\":\"NO_HEX\"}", ContentType.Application.Json); return@get }
             val m3u8 = hexToUrl(hex)
-            val testResp = httpClient.get(m3u8) { header("Referer", "https://govid.live/") }
+            val testResp = scrapeClient.get(m3u8) { header("Referer", "https://govid.live/") }
             val testBody = testResp.bodyAsText()
             val isPlaylist = testBody.trimStart().startsWith("#EXTM3U")
             val json = "{" +
