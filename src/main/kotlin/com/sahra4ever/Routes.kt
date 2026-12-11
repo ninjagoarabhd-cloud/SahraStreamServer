@@ -48,6 +48,21 @@ fun Routing.registerApiRoutes() {
         call.respondText(json, ContentType.Application.Json)
     }
 
+    get("/api/debug-anslayer-bridge") {
+        val name = call.request.queryParameters["name"].orEmpty()
+        if (name.isBlank()) {
+            call.respondText("{\"error\":\"MISSING_NAME\"}", ContentType.Application.Json)
+            return@get
+        }
+        val season = call.request.queryParameters["season"]?.toIntOrNull()
+        val episode = call.request.queryParameters["episode"]?.toIntOrNull()
+        try {
+            call.respondText(debugAnimeSlayerBridge(name, season, episode), ContentType.Application.Json)
+        } catch (e: Exception) {
+            call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+        }
+    }
+
     get("/api/debug-arabseed-eps") {
         val name = call.request.queryParameters["name"] ?: "Breaking Bad"
         try {
