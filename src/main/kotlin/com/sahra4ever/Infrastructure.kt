@@ -36,6 +36,25 @@ val httpClient = HttpClient(OkHttp) {
     install(HttpCookies) { storage = sharedCookieStorage }
 }
 
+val scrapeClient = HttpClient(OkHttp) {
+    engine {
+        config {
+            followRedirects(true)
+            retryOnConnectionFailure(true)
+            connectTimeout(6, TimeUnit.SECONDS)
+            readTimeout(30, TimeUnit.SECONDS)
+            writeTimeout(30, TimeUnit.SECONDS)
+            callTimeout(45, TimeUnit.SECONDS)
+        }
+    }
+    install(DefaultRequest) {
+        header(HttpHeaders.UserAgent, UA)
+        header(HttpHeaders.Accept, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+        header(HttpHeaders.AcceptLanguage, "en-US,en;q=0.9,ar;q=0.8")
+    }
+    install(HttpCookies) { storage = sharedCookieStorage }
+}
+
 fun jsonEscape(s: String): String {
     val sb = StringBuilder()
     for (c in s) when (c) {
@@ -62,7 +81,7 @@ suspend fun fetchHtml(url: String, referer: String? = null): String {
     var last: Exception? = null
     for (i in 0 until 3) {
         try {
-            val resp = httpClient.get(url) { if (referer != null) header("Referer", referer) }
+            val resp = scrapeClient.get(url) { if (referer != null) header("Referer", referer) }
             val body = resp.bodyAsText()
             if (isRealChallenge(body)) {
                 throw IllegalStateException("CLOUDFLARE len=${body.length} @ $url")
