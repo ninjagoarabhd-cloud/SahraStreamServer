@@ -3,9 +3,16 @@ package com.sahra4ever
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import io.ktor.client.statement.request
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
+import kotlin.math.min
 
 private val ANSLAYER_SEEDS = listOf("https://anslayer.com", "https://a-reslayer.com")
 private const val ANSLAYER_BASE_TTL_MS = 10L * 60L * 1000L
@@ -22,12 +29,16 @@ private data class AnslayerSeasonEntry(
     val id: String,
     val name: String,
     val maxEpisode: Int,
-    val minEpisodeId: Long
+    val minEpisodeId: Long,
+    val seasonIdx: Int = Int.MAX_VALUE
 )
 
 private data class AnslayerSeriesBridge(
     val orderedEntries: List<AnslayerSeasonEntry>,
-    val ts: Long
+    val ts: Long,
+    val primaryId: String = orderedEntries.firstOrNull()?.id.orEmpty(),
+    val primaryName: String = orderedEntries.firstOrNull()?.name.orEmpty(),
+    val variants: List<String> = emptyList()
 )
 
 private data class TmdbSeasonInfo(
@@ -40,6 +51,12 @@ private data class TmdbAnimeInfo(
     val variants: List<String>,
     val seasons: List<TmdbSeasonInfo>,
     val ts: Long
+)
+
+private data class SeasonPickResult(
+    val entry: AnslayerSeasonEntry?,
+    val localEp: Int,
+    val mode: String
 )
 
 private val anslayerBridgeCache = ConcurrentHashMap<String, AnslayerSeriesBridge>()
@@ -170,40 +187,17 @@ fun ansDecryptStreams(body: String): List<String> {
     return Regex(""""file"\s*:\s*"([^"]+)"""").findAll(json).map { it.groupValues[1].replace("\\/", "/") }.toList()
 }
 
-private fun unescapeJsonStr(s: String): String =
-    s.replace("\\/", "/").replace("\\\"", "\"").replace("\\u0026", "&").replace("\\\\", "\\")
-
 private fun parseTmdbSeasons(tvJson: String): List<TmdbSeasonInfo> {
-    val seasonsStart = tvJson.indexOf("\"seasons\"")
-    if (seasonsStart < 0) return emptyList()
-    val arrStart = tvJson.indexOf('[', seasonsStart)
-    if (arrStart < 0) return emptyList()
-    var depth = 0
-    var arrEnd = -1
-    for (i in arrStart until tvJson.length) {
-        when (tvJson[i]) {
-            '[' -> depth++
-            ']' -> {
-                depth--
-                if (depth == 0) {
-                    arrEnd = i
-                    break
-                }
-            }
-        }
-    }
-    if (arrEnd <= arrStart) return emptyList()
-    val arrSlice = tvJson.substring(arrStart, arrEnd + 1)
-    val objRegex = Regex("""\{[^{}]*}""")
-    return objRegex.findAll(arrSlice).mapNotNull { m ->
-        val obj = m.value
-        val sNum = Regex(""""season_number"\s*:\s*(\d+)""").find(obj)?.groupValues?.get(1)?.toIntOrNull()
-            ?: return@mapNotNull null
+    val root = runCatching { Json.parseToJsonElement(tvJson).jsonObject }.getOrNull() ?: return emptyList()
+    val seasonsArr = root["seasons"]?.jsonArray ?: return emptyList()
+    return seasonsArr.mapNotNull { el ->
+        val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
+        val sNum = obj["season_number"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
         if (sNum <= 0) return@mapNotNull null
-        val sName = Regex(""""name"\s*:\s*"([^"]*)"""").find(obj)?.groupValues?.get(1)?.let(::unescapeJsonStr).orEmpty()
-        val airDate = Regex(""""air_date"\s*:\s*"([^"]*)"""").find(obj)?.groupValues?.get(1).orEmpty()
+        val sName = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val airDate = obj["air_date"]?.jsonPrimitive?.contentOrNull.orEmpty()
         TmdbSeasonInfo(sNum, sName, airDate)
-    }.sortedWith(compareBy<TmdbSeasonInfo> { it.seasonNumber }.thenBy { it.airDate }).toList()
+    }.sortedWith(compareBy<TmdbSeasonInfo> { it.seasonNumber }.thenBy { it.airDate })
 }
 
 private suspend fun fetchTmdbAnimeInfo(cleanedQuery: String, aliasKey: String): TmdbAnimeInfo? {
@@ -219,14 +213,16 @@ private suspend fun fetchTmdbAnimeInfo(cleanedQuery: String, aliasKey: String): 
     }.getOrNull().orEmpty()
     if (searchJson.isBlank()) return null
 
-    val idMatches = Regex(""""id"\s*:\s*(\d+)""").findAll(searchJson).toList()
-    val typeMatches = Regex(""""media_type"\s*:\s*"([^"]+)"""").findAll(searchJson).toList()
+    val searchRoot = runCatching { Json.parseToJsonElement(searchJson).jsonObject }.getOrNull() ?: return null
+    val results = searchRoot["results"]?.jsonArray ?: return null
     var pickedId: String? = null
     var pickedType = "tv"
-    for (i in idMatches.indices) {
-        val t = typeMatches.getOrNull(i)?.groupValues?.get(1) ?: continue
+    for (el in results) {
+        val item = runCatching { el.jsonObject }.getOrNull() ?: continue
+        val t = item["media_type"]?.jsonPrimitive?.contentOrNull ?: continue
+        val idVal = item["id"]?.jsonPrimitive?.intOrNull ?: continue
         if (t == "tv" || t == "movie") {
-            pickedId = idMatches[i].groupValues[1]
+            pickedId = idVal.toString()
             pickedType = t
             if (t == "tv") break
         }
@@ -244,9 +240,15 @@ private suspend fun fetchTmdbAnimeInfo(cleanedQuery: String, aliasKey: String): 
         }.bodyAsText()
     }.getOrNull().orEmpty()
 
-    val origName = Regex(""""original_(?:name|title)"\s*:\s*"([^"]+)"""").find(enDetails)?.groupValues?.get(1)?.let(::unescapeJsonStr)
-    val enName = Regex(""""(?:name|title)"\s*:\s*"([^"]+)"""").find(enDetails)?.groupValues?.get(1)?.let(::unescapeJsonStr)
-    val arName = Regex(""""(?:name|title)"\s*:\s*"([^"]+)"""").find(arDetails)?.groupValues?.get(1)?.let(::unescapeJsonStr)
+    val enObj = if (enDetails.isNotBlank()) runCatching { Json.parseToJsonElement(enDetails).jsonObject }.getOrNull() else null
+    val arObj = if (arDetails.isNotBlank()) runCatching { Json.parseToJsonElement(arDetails).jsonObject }.getOrNull() else null
+
+    val origName = enObj?.get("original_name")?.jsonPrimitive?.contentOrNull
+        ?: enObj?.get("original_title")?.jsonPrimitive?.contentOrNull
+    val enName = enObj?.get("name")?.jsonPrimitive?.contentOrNull
+        ?: enObj?.get("title")?.jsonPrimitive?.contentOrNull
+    val arName = arObj?.get("name")?.jsonPrimitive?.contentOrNull
+        ?: arObj?.get("title")?.jsonPrimitive?.contentOrNull
 
     val variants = listOfNotNull(origName, arName, enName)
         .map { cleanAnslayerQuery(it) }
@@ -282,11 +284,24 @@ private fun orderSiblingsWithTmdb(
     if (tmdbSeasons.isEmpty()) {
         val primaryEntry = entriesWithMeta.firstOrNull { it.id == primaryId }
         val otherEntries = entriesWithMeta.filter { it.id != primaryId }.sortedBy { it.minEpisodeId }
-        return if (primaryEntry != null) listOf(primaryEntry) + otherEntries else otherEntries
+        val baseOrdered = if (primaryEntry != null) listOf(primaryEntry) + otherEntries else otherEntries
+        return baseOrdered.mapIndexed { idx, entry -> entry.copy(seasonIdx = idx) }
     }
 
     val baseTitleNorm = entriesWithMeta.firstOrNull { it.id == primaryId }?.name
         ?.let { normalizeTitle(cleanAnslayerQuery(it)) }.orEmpty()
+
+    val finalNoExplicit = entriesWithMeta.filter { entry ->
+        extractExplicitSeasonNumber(entry.name) == null &&
+            entry.name.contains("final", ignoreCase = true)
+    }.sortedBy { it.minEpisodeId }
+
+    val k = min(finalNoExplicit.size, tmdbSeasons.size)
+    val finalStartIdx = tmdbSeasons.size - k
+    val finalIdxById = mutableMapOf<String, Int>()
+    for (i in 0 until k) {
+        finalIdxById[finalNoExplicit[i].id] = finalStartIdx + i
+    }
 
     val indexed = entriesWithMeta.map { entry ->
         val explicitNum = extractExplicitSeasonNumber(entry.name)
@@ -295,16 +310,18 @@ private fun orderSiblingsWithTmdb(
             candNorm.removePrefix(baseTitleNorm).trim(':', '-', ' ')
         } else ""
 
-        var matchedIdx = Int.MAX_VALUE
-        if (entry.id == primaryId && (explicitNum == null || explicitNum == 1)) {
-            val s1Idx = tmdbSeasons.indexOfFirst { it.seasonNumber == 1 }
-            matchedIdx = if (s1Idx >= 0) s1Idx else 0
-        } else if (explicitNum != null) {
-            val idx = tmdbSeasons.indexOfFirst { it.seasonNumber == explicitNum }
-            if (idx >= 0) matchedIdx = idx
+        var matchedIdx = finalIdxById[entry.id] ?: Int.MAX_VALUE
+        if (matchedIdx == Int.MAX_VALUE) {
+            if (entry.id == primaryId && (explicitNum == null || explicitNum == 1)) {
+                val s1Idx = tmdbSeasons.indexOfFirst { it.seasonNumber == 1 }
+                matchedIdx = if (s1Idx >= 0) s1Idx else 0
+            } else if (explicitNum != null) {
+                val idx = tmdbSeasons.indexOfFirst { it.seasonNumber == explicitNum }
+                if (idx >= 0) matchedIdx = idx
+            }
         }
 
-        if (matchedIdx == Int.MAX_VALUE) {
+        if (matchedIdx == Int.MAX_VALUE && !(explicitNum == null && entry.name.contains("final", ignoreCase = true))) {
             for ((idx, ts) in tmdbSeasons.withIndex()) {
                 if (ts.name.isBlank()) continue
                 val directScore = anslayerMatchScore(entry.name, ts.name)
@@ -316,21 +333,11 @@ private fun orderSiblingsWithTmdb(
             }
         }
 
-        if (matchedIdx == Int.MAX_VALUE && entry.name.contains("final", ignoreCase = true)) {
-            val finalIdx = tmdbSeasons.indexOfLast { it.name.contains("final", ignoreCase = true) }
-            if (finalIdx >= 0) {
-                matchedIdx = finalIdx
-            } else if (tmdbSeasons.isNotEmpty()) {
-                matchedIdx = tmdbSeasons.lastIndex
-            }
-        }
-
-        entry to matchedIdx
+        entry.copy(seasonIdx = matchedIdx)
     }
 
     return indexed
-        .sortedWith(compareBy<Pair<AnslayerSeasonEntry, Int>> { it.second }.thenBy { it.first.minEpisodeId })
-        .map { it.first }
+        .sortedWith(compareBy<AnslayerSeasonEntry> { it.seasonIdx }.thenBy { it.minEpisodeId })
 }
 
 private suspend fun fetchAnslayerCandidates(api: String, cleanedQuery: String): List<Pair<String, String>> {
@@ -407,6 +414,7 @@ private suspend fun buildAnslayerBridgeForQuery(
     csec: String,
     searchQuery: String,
     cacheKey: String,
+    variants: List<String>,
     tmdbSeasonsProvider: suspend () -> List<TmdbSeasonInfo>
 ): Pair<AnslayerSeriesBridge, Map<String, String>>? {
     val now = System.currentTimeMillis()
@@ -455,7 +463,13 @@ private suspend fun buildAnslayerBridgeForQuery(
         it.id == primaryId || normalizeTitle(cleanAnslayerQuery(it.name)).startsWith(baseNorm)
     }
     val ordered = orderSiblingsWithTmdb(safeEntries, primaryId, tmdbSeasons)
-    val bridge = AnslayerSeriesBridge(ordered, now)
+    val bridge = AnslayerSeriesBridge(
+        orderedEntries = ordered,
+        ts = now,
+        primaryId = primaryId,
+        primaryName = primaryName,
+        variants = variants
+    )
     if (cacheKey.isNotBlank()) anslayerBridgeCache[cacheKey] = bridge
     return bridge to detailsMemo
 }
@@ -472,11 +486,11 @@ private suspend fun resolveAnslayerBridge(
 
     val overrideSeasonIds = ANSLAYER_SEASON_OVERRIDES[cleanedQuery] ?: ANSLAYER_SEASON_OVERRIDES[aliasKey]
     if (!overrideSeasonIds.isNullOrEmpty()) {
-        val entries = overrideSeasonIds.map { sid ->
+        val entries = overrideSeasonIds.mapIndexed { idx, sid ->
             val dBody = fetchAnslayerDetails(api, cid, csec, sid).also { if (it.isNotBlank()) detailsMemo[sid] = it }
             val maxEp = if (dBody.isNotBlank()) parseAnslayerEpisodes(dBody).mapNotNull { it.first }.maxOrNull() ?: 0 else 0
             val minEpId = if (dBody.isNotBlank()) extractMinEpisodeId(dBody) else Long.MAX_VALUE
-            AnslayerSeasonEntry(sid, cleanedQuery, maxEp, minEpId)
+            AnslayerSeasonEntry(sid, cleanedQuery, maxEp, minEpId, seasonIdx = idx)
         }
         val bridge = AnslayerSeriesBridge(entries, now)
         if (aliasKey.isNotBlank()) anslayerBridgeCache[aliasKey] = bridge
@@ -495,20 +509,76 @@ private suspend fun resolveAnslayerBridge(
         return info?.seasons.orEmpty()
     }
 
-    buildAnslayerBridgeForQuery(api, cid, csec, cleanedQuery, aliasKey, ::getTmdbSeasons)?.let {
+    buildAnslayerBridgeForQuery(api, cid, csec, cleanedQuery, aliasKey, emptyList(), ::getTmdbSeasons)?.let {
         return it
     }
 
     val tmdbInfo = cachedTmdbInfo ?: fetchTmdbAnimeInfo(cleanedQuery, aliasKey).also { cachedTmdbInfo = it }
     if (tmdbInfo != null) {
-        for (variant in tmdbInfo.variants) {
+        val variantsList = tmdbInfo.variants
+        for (variant in variantsList) {
             if (normalizeTitle(variant) == aliasKey) continue
-            buildAnslayerBridgeForQuery(api, cid, csec, variant, aliasKey, ::getTmdbSeasons)?.let {
-                return it
+            val built = buildAnslayerBridgeForQuery(api, cid, csec, variant, aliasKey, variantsList, ::getTmdbSeasons)
+            if (built != null) {
+                val (bridge, _) = built
+                if (anslayerMatchScore(variant, bridge.primaryName) >= 0.85) {
+                    return built
+                } else {
+                    anslayerBridgeCache.remove(aliasKey)
+                }
             }
         }
     }
     return null
+}
+
+private fun pickSeasonEntry(
+    ordered: List<AnslayerSeasonEntry>,
+    reqSeason: Int,
+    reqEp: Int,
+    seasonCounts: List<Int>
+): SeasonPickResult {
+    if (ordered.isEmpty()) return SeasonPickResult(null, reqEp, "none")
+
+    val group = ordered.filter { it.seasonIdx == reqSeason - 1 }
+    if (group.isNotEmpty()) {
+        var remaining = reqEp
+        for (entry in group) {
+            if (entry.maxEpisode <= 0) continue
+            if (remaining <= entry.maxEpisode) {
+                return SeasonPickResult(entry, remaining, "group_cumulative")
+            }
+            remaining -= entry.maxEpisode
+        }
+    }
+
+    if (ordered.size == 1 && reqSeason > 1 && seasonCounts.size >= reqSeason - 1) {
+        val candidateEp = seasonCounts.take(reqSeason - 1).sum() + reqEp
+        if (candidateEp <= ordered.first().maxEpisode) {
+            return SeasonPickResult(ordered.first(), candidateEp, "reverse_counts")
+        }
+        return SeasonPickResult(null, reqEp, "none")
+    }
+
+    val primaryCount = ordered.first().maxEpisode
+    if (reqSeason == 1 && primaryCount > 0 && reqEp > primaryCount) {
+        var remaining = reqEp
+        for (entry in ordered) {
+            if (entry.maxEpisode <= 0) continue
+            if (remaining <= entry.maxEpisode) {
+                return SeasonPickResult(entry, remaining, "merged_s1")
+            }
+            remaining -= entry.maxEpisode
+        }
+        return SeasonPickResult(null, reqEp, "none")
+    }
+
+    val direct = ordered.firstOrNull { it.seasonIdx == reqSeason - 1 }
+    return if (direct != null) {
+        SeasonPickResult(direct, reqEp, "direct_season_idx")
+    } else {
+        SeasonPickResult(null, reqEp, "none")
+    }
 }
 
 suspend fun debugAnimeSlayerMatch(query: String): String {
@@ -526,6 +596,48 @@ suspend fun debugAnimeSlayerMatch(query: String): String {
     }
     val pickedJson = pickedId?.let { "\"${jsonEscape(it)}\"" } ?: "null"
     return "{\"query\":\"${jsonEscape(cleaned)}\",\"top\":[$topJson],\"pickedId\":$pickedJson}"
+}
+
+suspend fun debugAnimeSlayerBridge(query: String, season: Int? = null, episode: Int? = null): String {
+    val cleaned = cleanAnslayerQuery(query)
+    val aliasKey = normalizeTitle(cleaned)
+    val base = resolveAnslayerBase()
+    val api = "$base/anime/public"
+    val cid = "android-app2"
+    val csec = "7befba6263cc14c90d2f1d6da2c5cf9b251bfbbd"
+
+    val resolved = resolveAnslayerBridge(api, cid, csec, cleaned, aliasKey)
+    val tmdbVariants = anslayerTmdbCache[aliasKey]?.variants
+        ?: resolved?.first?.variants
+        ?: emptyList()
+    if (resolved == null) {
+        val variantsJson = tmdbVariants.joinToString(",") { "\"${jsonEscape(it)}\"" }
+        return "{\"query\":\"${jsonEscape(cleaned)}\",\"variants\":[$variantsJson],\"primaryId\":null,\"ordered\":[],\"pickedName\":null,\"localEp\":null,\"mode\":\"none\"}"
+    }
+
+    val bridge = resolved.first
+    val reqSeason = (season ?: 1).coerceAtLeast(1)
+    val reqEp = episode ?: 1
+    val pick = pickSeasonEntry(bridge.orderedEntries, reqSeason, reqEp, emptyList())
+
+    val variantsJson = (if (tmdbVariants.isNotEmpty()) tmdbVariants else bridge.variants)
+        .joinToString(",") { "\"${jsonEscape(it)}\"" }
+    val primaryIdJson = if (bridge.primaryId.isNotBlank()) "\"${jsonEscape(bridge.primaryId)}\"" else "null"
+    val orderedJson = bridge.orderedEntries.joinToString(",") { e ->
+        "{\"name\":\"${jsonEscape(e.name)}\",\"seasonIdx\":${e.seasonIdx},\"maxEpisode\":${e.maxEpisode}}"
+    }
+    val pickedNameJson = pick.entry?.name?.let { "\"${jsonEscape(it)}\"" } ?: "null"
+    val localEpJson = if (pick.entry != null) pick.localEp.toString() else "null"
+
+    return "{" +
+        "\"query\":\"${jsonEscape(cleaned)}\"," +
+        "\"variants\":[$variantsJson]," +
+        "\"primaryId\":$primaryIdJson," +
+        "\"ordered\":[$orderedJson]," +
+        "\"pickedName\":$pickedNameJson," +
+        "\"localEp\":$localEpJson," +
+        "\"mode\":\"${jsonEscape(pick.mode)}\"" +
+        "}"
 }
 
 suspend fun resolveAnimeSlayer(
@@ -546,40 +658,9 @@ suspend fun resolveAnimeSlayer(
 
     val reqSeason = (season ?: 1).coerceAtLeast(1)
     val reqEp = episode ?: 1
-    val primaryCount = ordered.first().maxEpisode
-
-    val targetEntry: AnslayerSeasonEntry?
-    val localEp: Int
-    if (ordered.size == 1 && reqSeason > 1 && seasonCounts.size >= reqSeason - 1) {
-        val candidateEp = seasonCounts.take(reqSeason - 1).sum() + reqEp
-        if (candidateEp <= ordered.first().maxEpisode) {
-            targetEntry = ordered.first()
-            localEp = candidateEp
-        } else {
-            targetEntry = null
-            localEp = reqEp
-        }
-    } else if (reqSeason == 1 && primaryCount > 0 && reqEp > primaryCount) {
-        var remaining = reqEp
-        var picked: AnslayerSeasonEntry? = null
-        var pickedEp = reqEp
-        for (entry in ordered) {
-            if (entry.maxEpisode <= 0) continue
-            if (remaining <= entry.maxEpisode) {
-                picked = entry
-                pickedEp = remaining
-                break
-            }
-            remaining -= entry.maxEpisode
-        }
-        targetEntry = picked
-        localEp = pickedEp
-    } else {
-        targetEntry = ordered.getOrNull(reqSeason - 1)
-        localEp = reqEp
-    }
-
-    if (targetEntry == null) return null
+    val pick = pickSeasonEntry(ordered, reqSeason, reqEp, seasonCounts)
+    val targetEntry = pick.entry ?: return null
+    val localEp = pick.localEp
 
     val detailsBody = detailsMemo[targetEntry.id] ?: fetchAnslayerDetails(api, cid, csec, targetEntry.id)
     if (detailsBody.isBlank()) return null
