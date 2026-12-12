@@ -72,6 +72,15 @@ private fun isTopCinemaMovieHint(title: String, url: String): Boolean {
     return dec.contains("/movies/") || dec.contains("/فيلم") || t.contains("فيلم")
 }
 
+private val TOPCINEMA_NOISE_REGEX = Regex(
+    """(?:مشاهدة|فيلم|مسلسل|مترجم|مدبلج|اون لاين|كامل|جميع الحلقات|الموسم\s+\S+|الحلقة\s+\S+|انمي|تحميل|\b(?:19|20)\d{2}\b)"""
+)
+
+private fun cleanTopCinemaTitle(raw: String): String =
+    TOPCINEMA_NOISE_REGEX.replace(raw, " ")
+        .replace(Regex("""\s+"""), " ")
+        .trim()
+
 private fun pickBestTopCinemaHit(
     query: String,
     hits: List<TopCinemaSearchHit>,
@@ -82,15 +91,15 @@ private fun pickBestTopCinemaHit(
     val qTokens = query.lowercase().split(Regex("\\s+")).map { normTitle(it) }.filter { it.length >= 2 }
 
     return hits.mapNotNull { hit ->
-        val cNorm = normTitle(hit.title)
+        val cNorm = normTitle(cleanTopCinemaTitle(hit.title))
         if (cNorm.isBlank() || hit.url.isBlank()) return@mapNotNull null
 
         var score = 0
         if (qNorm.isNotEmpty()) {
             when {
-                cNorm == qNorm -> score += 120
-                cNorm.startsWith(qNorm) -> score += 85
-                cNorm.contains(qNorm) -> score += 70
+                cNorm == qNorm -> score += 200
+                cNorm.startsWith(qNorm) -> score += 130
+                cNorm.contains(qNorm) -> score += 100
                 qNorm.contains(cNorm) && cNorm.length >= 4 -> score += 45
             }
         }
@@ -228,7 +237,7 @@ suspend fun resolveTopCinemaBase(): String {
 }
 
 private suspend fun searchTopCinemaWpJson(base: String, query: String): List<TopCinemaSearchHit> {
-    val url = "$base/wp-json/wp/v2/posts?search=${urlEncode(query)}&per_page=15&_embed"
+    val url = "$base/wp-json/wp/v2/posts?search=${urlEncode(query)}&per_page=30&_embed"
     val resp = scrapeClient.get(url) {
         header("User-Agent", UA)
         header("Accept", "application/json,text/plain,*/*")
@@ -249,10 +258,9 @@ private suspend fun searchTopCinemaWpJson(base: String, query: String): List<Top
     }
 }
 
-private suspend fun searchTopCinemaHtml(base: String, query: String): List<TopCinemaSearchHit> {
-    val html = fetchHtml("$base/search/?query=${urlEncode(query)}&type=all", "$base/")
+private fun parseTopCinemaHtmlHits(html: String, base: String): List<TopCinemaSearchHit> {
     val doc = Jsoup.parse(html, base)
-    return doc.select(".Posts--List .Small--Box a, .GridItem a").mapNotNull { a ->
+    return doc.select(".Posts--List .Small--Box a, .GridItem a, article a").mapNotNull { a ->
         val href = a.absUrl("href").trim()
         val rawTitle = a.attr("title").ifBlank {
             a.selectFirst("h3, h2, .title, strong")?.text().orEmpty()
@@ -260,6 +268,19 @@ private suspend fun searchTopCinemaHtml(base: String, query: String): List<TopCi
         val title = decodeTopCinemaEntities(rawTitle)
         if (href.isBlank() || title.isBlank()) null else TopCinemaSearchHit(title, href)
     }.distinctBy { it.url }
+}
+
+private suspend fun searchTopCinemaHtml(base: String, query: String): List<TopCinemaSearchHit> {
+    val primaryHtml = runCatching {
+        fetchHtml("$base/search/?query=${urlEncode(query)}&type=all", "$base/")
+    }.getOrNull().orEmpty()
+    val primaryHits = if (primaryHtml.isNotBlank()) parseTopCinemaHtmlHits(primaryHtml, base) else emptyList()
+    if (primaryHits.isNotEmpty()) return primaryHits
+
+    val fallbackHtml = runCatching {
+        fetchHtml("$base/?s=${urlEncode(query)}", "$base/")
+    }.getOrNull().orEmpty()
+    return if (fallbackHtml.isNotBlank()) parseTopCinemaHtmlHits(fallbackHtml, base) else emptyList()
 }
 
 private suspend fun navigateToEpisodePage(
@@ -355,6 +376,7 @@ private suspend fun collectWatchEmbeds(
     }
 
     // 2) Server list items via Ajaxat/Single/Server.php (max 8)
+    val ajaxOrigin = extractOrigin(watchUrl) ?: base
     val serverItems = watchDoc.select("li.server--item, .watch--servers--list li").take(8)
     val pagePostId = watchDoc.selectFirst("[data-id], [data-post]")?.let {
         it.attr("data-id").ifBlank { it.attr("data-post") }
@@ -369,7 +391,7 @@ private suspend fun collectWatchEmbeds(
         if (postId.isBlank()) continue
 
         val ajaxBody = runCatching {
-            scrapeClient.post("$base/wp-content/themes/movies2023/Ajaxat/Single/Server.php") {
+            scrapeClient.post("$ajaxOrigin/wp-content/themes/movies2023/Ajaxat/Single/Server.php") {
                 header("User-Agent", UA)
                 header("Referer", watchUrl)
                 header("X-Requested-With", "XMLHttpRequest")
@@ -425,9 +447,18 @@ suspend fun resolveTopCinema(
 ): Map<String, String>? {
     val base = resolveTopCinemaBase()
     val isSeries = episode != null
+    val qNorm = normTitle(query)
 
     val wpHits = runCatching { searchTopCinemaWpJson(base, query) }.getOrDefault(emptyList())
-    val hits = if (wpHits.isNotEmpty()) wpHits else runCatching { searchTopCinemaHtml(base, query) }.getOrDefault(emptyList())
+    val hasExactishWp = qNorm.isNotEmpty() && wpHits.any {
+        normTitle(cleanTopCinemaTitle(it.title)).contains(qNorm)
+    }
+    val htmlHits = if (wpHits.isEmpty() || !hasExactishWp) {
+        runCatching { searchTopCinemaHtml(base, query) }.getOrDefault(emptyList())
+    } else {
+        emptyList()
+    }
+    val hits = (wpHits + htmlHits).distinctBy { it.url }
     val best = pickBestTopCinemaHit(query, hits, isSeries) ?: return null
 
     val epOrMovieUrl = if (episode != null) {
@@ -460,14 +491,25 @@ suspend fun debugTopCinema(
 ): String {
     val base = resolveTopCinemaBase()
     val isSeries = episode != null
+    val qNorm = normTitle(query)
 
-    var searchMethod = "wp-json"
-    var hits = runCatching { searchTopCinemaWpJson(base, query) }.getOrDefault(emptyList())
-    if (hits.isEmpty()) {
-        searchMethod = "html"
-        hits = runCatching { searchTopCinemaHtml(base, query) }.getOrDefault(emptyList())
+    val wpHits = runCatching { searchTopCinemaWpJson(base, query) }.getOrDefault(emptyList())
+    val hasExactishWp = qNorm.isNotEmpty() && wpHits.any {
+        normTitle(cleanTopCinemaTitle(it.title)).contains(qNorm)
     }
-    if (hits.isEmpty()) searchMethod = "none"
+    val htmlHits = if (wpHits.isEmpty() || !hasExactishWp) {
+        runCatching { searchTopCinemaHtml(base, query) }.getOrDefault(emptyList())
+    } else {
+        emptyList()
+    }
+    val hits = (wpHits + htmlHits).distinctBy { it.url }
+
+    val searchMethod = when {
+        wpHits.isNotEmpty() && htmlHits.isNotEmpty() -> "wp-json+html"
+        wpHits.isNotEmpty() -> "wp-json"
+        htmlHits.isNotEmpty() -> "html"
+        else -> "none"
+    }
 
     val best = pickBestTopCinemaHit(query, hits, isSeries)
     val targetUrl = best?.url
@@ -501,6 +543,7 @@ suspend fun debugTopCinema(
         }
     }
 
+    val topHitsJson = hits.take(5).joinToString(",") { "\"${jsonEscape(it.title)}\"" }
     val embedUrlsJson = embedUrls.take(6).joinToString(",") { "\"${jsonEscape(it)}\"" }
     val resolvedJson = if (resolved != null) {
         "{" +
@@ -516,6 +559,9 @@ suspend fun debugTopCinema(
     return "{" +
         "\"base\":\"${jsonEscape(base)}\"," +
         "\"searchMethod\":\"$searchMethod\"," +
+        "\"wpCount\":${wpHits.size}," +
+        "\"htmlCount\":${htmlHits.size}," +
+        "\"topHits\":[$topHitsJson]," +
         "\"targetUrl\":" + (if (targetUrl != null) "\"${jsonEscape(targetUrl)}\"" else "null") + "," +
         "\"epUrl\":" + (if (epUrl != null) "\"${jsonEscape(epUrl)}\"" else "null") + "," +
         "\"watchUrl\":" + (if (watchUrl != null) "\"${jsonEscape(watchUrl)}\"" else "null") + "," +
