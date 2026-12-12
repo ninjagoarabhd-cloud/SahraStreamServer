@@ -17,11 +17,14 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.parser.Parser
+import java.io.IOException
 import java.net.URI
 import java.net.URLDecoder
 
 val TOPCINEMA_GATEWAYS = listOf(
     "https://topcinema.film",
+    "https://topcineema.com",
+    "https://topcinema.fan",
     "https://web8.topcinema.cam",
     "https://topcinema.chat"
 )
@@ -30,6 +33,11 @@ private const val TOPCINEMA_BASE_TTL_MS = 10L * 60L * 1000L
 
 @Volatile private var cachedTopCinemaBase: String? = null
 @Volatile private var cachedTopCinemaBaseTs: Long = 0L
+
+private fun invalidateTopCinemaBase() {
+    cachedTopCinemaBase = null
+    cachedTopCinemaBaseTs = 0L
+}
 
 private data class TopCinemaSearchHit(
     val title: String,
@@ -201,6 +209,22 @@ private fun isIgnoredEmbedUrl(url: String): Boolean {
         low.contains("facebook.com")
 }
 
+private fun isNetworkOrBlockError(e: Throwable): Boolean {
+    if (e is IOException) return true
+    val msg = e.message.orEmpty().lowercase()
+    return msg.contains("403") ||
+        msg.contains("429") ||
+        msg.contains("502") ||
+        msg.contains("503") ||
+        msg.contains("504") ||
+        msg.contains("cloudflare") ||
+        msg.contains("challenge") ||
+        msg.contains("blocked") ||
+        msg.contains("timeout") ||
+        msg.contains("fetch failed") ||
+        msg.contains("http ")
+}
+
 suspend fun resolveTopCinemaBase(): String {
     val now = System.currentTimeMillis()
     val cached = cachedTopCinemaBase
@@ -244,8 +268,15 @@ private suspend fun searchTopCinemaWpJson(base: String, query: String): List<Top
         header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
         header("Referer", "$base/")
     }
-    if (resp.status.value != 200) return emptyList()
+    val status = resp.status.value
+    if (status == 403 || status == 429 || status >= 500) {
+        throw IllegalStateException("HTTP $status @ $url")
+    }
+    if (status != 200) return emptyList()
     val body = resp.bodyAsText().trim()
+    if (isRealChallenge(body)) {
+        throw IllegalStateException("CLOUDFLARE challenge @ $url")
+    }
     if (!body.startsWith("[")) return emptyList()
 
     val arr = Json.parseToJsonElement(body).jsonArray
@@ -271,16 +302,29 @@ private fun parseTopCinemaHtmlHits(html: String, base: String): List<TopCinemaSe
 }
 
 private suspend fun searchTopCinemaHtml(base: String, query: String): List<TopCinemaSearchHit> {
-    val primaryHtml = runCatching {
+    var primaryError: Throwable? = null
+    val primaryHtml = try {
         fetchHtml("$base/search/?query=${urlEncode(query)}&type=all", "$base/")
-    }.getOrNull().orEmpty()
+    } catch (e: Throwable) {
+        primaryError = e
+        ""
+    }
     val primaryHits = if (primaryHtml.isNotBlank()) parseTopCinemaHtmlHits(primaryHtml, base) else emptyList()
     if (primaryHits.isNotEmpty()) return primaryHits
 
-    val fallbackHtml = runCatching {
+    var fallbackError: Throwable? = null
+    val fallbackHtml = try {
         fetchHtml("$base/?s=${urlEncode(query)}", "$base/")
-    }.getOrNull().orEmpty()
-    return if (fallbackHtml.isNotBlank()) parseTopCinemaHtmlHits(fallbackHtml, base) else emptyList()
+    } catch (e: Throwable) {
+        fallbackError = e
+        ""
+    }
+    val fallbackHits = if (fallbackHtml.isNotBlank()) parseTopCinemaHtmlHits(fallbackHtml, base) else emptyList()
+    if (fallbackHits.isNotEmpty()) return fallbackHits
+
+    val err = fallbackError ?: primaryError
+    if (err != null) throw err
+    return emptyList()
 }
 
 private suspend fun navigateToEpisodePage(
@@ -440,24 +484,31 @@ private suspend fun collectWatchEmbeds(
     return serverItems.size to embeds.toList()
 }
 
-suspend fun resolveTopCinema(
+private suspend fun resolveTopCinemaWithBase(
+    base: String,
     query: String,
     season: Int? = null,
     episode: Int? = null
 ): Map<String, String>? {
-    val base = resolveTopCinemaBase()
     val isSeries = episode != null
     val qNorm = normTitle(query)
 
-    val wpHits = runCatching { searchTopCinemaWpJson(base, query) }.getOrDefault(emptyList())
+    val wpRes = runCatching { searchTopCinemaWpJson(base, query) }
+    val wpHits = wpRes.getOrDefault(emptyList())
     val hasExactishWp = qNorm.isNotEmpty() && wpHits.any {
         normTitle(cleanTopCinemaTitle(it.title)).contains(qNorm)
     }
-    val htmlHits = if (wpHits.isEmpty() || !hasExactishWp) {
-        runCatching { searchTopCinemaHtml(base, query) }.getOrDefault(emptyList())
+    val htmlRes = if (wpHits.isEmpty() || !hasExactishWp) {
+        runCatching { searchTopCinemaHtml(base, query) }
     } else {
-        emptyList()
+        Result.success(emptyList())
     }
+    val htmlHits = htmlRes.getOrDefault(emptyList())
+
+    if (wpRes.isFailure && htmlRes.isFailure) {
+        throw (htmlRes.exceptionOrNull() ?: wpRes.exceptionOrNull()!!)
+    }
+
     val hits = (wpHits + htmlHits).distinctBy { it.url }
     val best = pickBestTopCinemaHit(query, hits, isSeries) ?: return null
 
@@ -482,6 +533,22 @@ suspend fun resolveTopCinema(
     }
 
     return null
+}
+
+suspend fun resolveTopCinema(
+    query: String,
+    season: Int? = null,
+    episode: Int? = null
+): Map<String, String>? {
+    val firstBase = resolveTopCinemaBase()
+    return try {
+        resolveTopCinemaWithBase(firstBase, query, season, episode)
+    } catch (e: Exception) {
+        if (!isNetworkOrBlockError(e)) throw e
+        invalidateTopCinemaBase()
+        val freshBase = resolveTopCinemaBase()
+        resolveTopCinemaWithBase(freshBase, query, season, episode)
+    }
 }
 
 suspend fun debugTopCinema(
