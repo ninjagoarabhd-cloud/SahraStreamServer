@@ -561,6 +561,42 @@ fun Routing.registerApiRoutes() {
         )
     }
 
+    get("/api/debug-topcinema") {
+        val name = call.request.queryParameters["name"] ?: "Breaking Bad"
+        val season = call.request.queryParameters["season"]?.toIntOrNull()
+        val episode = call.request.queryParameters["episode"]?.toIntOrNull()
+        try {
+            call.respondText(debugTopCinema(name, season, episode), ContentType.Application.Json)
+        } catch (e: Exception) {
+            call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+        }
+    }
+
+    get("/api/topcinema") {
+        val name = call.request.queryParameters["name"] ?: "Inception"
+        val season = call.request.queryParameters["season"]?.toIntOrNull()
+        val ep = call.request.queryParameters["episode"]?.toIntOrNull()
+        val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
+        val key = "topcinema|$name|s=${season ?: 1}|ep=${ep ?: 1}"
+        try {
+            val outcome = singleFlightResolve(
+                key = key,
+                statSource = "topcinema",
+                refresh = refresh,
+                failureJson = "{\"success\":false,\"error\":\"TOPCINEMA_NO_LINK\"}"
+            ) {
+                val r = semaphoreFor("topcinema").withPermit { resolveTopCinema(name, season, ep) }
+                if (r == null) null else {
+                    val kind = r["kind"] ?: "m3u8"
+                    "{\"success\":true,\"source\":\"topcinema\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(r["url"]!!)}\",\"referer\":\"${jsonEscape(r["referer"]!!)}\"}" to kind
+                }
+            }
+            respondWithResolveHeaders(call, outcome)
+        } catch (e: Exception) {
+            call.respondText("{\"success\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
+        }
+    }
+
     get("/api/test-mycima") {
         val results = mutableListOf<String>()
         for (g in MYCIMA_GATEWAYS) {
@@ -1040,8 +1076,16 @@ fun Routing.registerApiRoutes() {
         val season = call.request.queryParameters["season"]?.toIntOrNull()
         val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
         val cacheKey = (if (force == null) name else "$name@$force") + "|s=" + (season ?: 1) + "|ep=" + (ep ?: 1)
-        val statSource = if (force == "mycima") "mycima" else "arabseed"
-        var lastStage = if (force == "mycima") "mycima-base" else "search"
+        val statSource = when (force) {
+            "mycima" -> "mycima"
+            "topcinema" -> "topcinema"
+            else -> "arabseed"
+        }
+        var lastStage = when (force) {
+            "mycima" -> "mycima-base"
+            "topcinema" -> "topcinema-base"
+            else -> "search"
+        }
 
         try {
             val outcome = singleFlightResolve(
@@ -1050,7 +1094,7 @@ fun Routing.registerApiRoutes() {
                 refresh = refresh,
                 failureJson = "{\"success\":false,\"error\":\"ALL_SOURCES_FAILED\"}"
             ) {
-                val arabJson: String? = if (force == "mycima") null else try {
+                val arabJson: String? = if (force == "mycima" || force == "topcinema") null else try {
                     semaphoreFor("arabseed").withPermit {
                         lastStage = "search"
                         val base = resolveFinalBase()
@@ -1170,8 +1214,10 @@ fun Routing.registerApiRoutes() {
 
                 if (arabJson != null) {
                     arabJson to "play"
-                } else {
-                    val myJson: String? = if (force == "arabseed") null else try {
+                } else if (force == "arabseed") {
+                    null
+                } else if (force == "mycima") {
+                    val myJson: String? = try {
                         lastStage = "mycima-base"
                         semaphoreFor("mycima").withPermit {
                             val r = resolveMyCima(name, ep)
@@ -1188,6 +1234,19 @@ fun Routing.registerApiRoutes() {
                         null
                     }
                     if (myJson != null) myJson to "m3u8" else null
+                } else {
+                    try {
+                        lastStage = "topcinema-base"
+                        semaphoreFor("topcinema").withPermit {
+                            val r = resolveTopCinema(name, season, ep)
+                            if (r == null) null else {
+                                val kind = r["kind"] ?: "m3u8"
+                                "{\"success\":true,\"source\":\"topcinema\",\"kind\":\"$kind\",\"m3u8\":\"" + jsonEscape(r["url"]!!) + "\",\"referer\":\"" + jsonEscape(r["referer"]!!) + "\",\"altServers\":[]}" to kind
+                            }
+                        }
+                    } catch (_: Exception) {
+                        null
+                    }
                 }
             }
             val finalOutcome = if (!outcome.json.contains("\"success\":true") && !outcome.json.contains("\"stage\"")) {
