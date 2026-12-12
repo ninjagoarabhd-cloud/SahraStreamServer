@@ -2,11 +2,15 @@ package com.sahra4ever
 
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.request
 import io.ktor.http.ContentType
 import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.withPermit
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
@@ -471,6 +475,90 @@ fun Routing.registerApiRoutes() {
         } catch (e: Exception) {
             call.respondText("{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}", ContentType.Application.Json)
         }
+    }
+
+    get("/api/test-topcinema") {
+        val gateways = listOf(
+            "https://topcinema.film",
+            "https://web8.topcinema.cam",
+            "https://topcinema.chat",
+            "https://topcinema.plus",
+            "https://topcima.online"
+        )
+
+        val probes = coroutineScope {
+            gateways.map { g ->
+                async {
+                    try {
+                        val resp = scrapeClient.get("$g/") {
+                            header("User-Agent", UA)
+                            header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                            header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
+                            header("Referer", "$g/")
+                        }
+                        val status = resp.status.value
+                        val finalUrl = resp.request.url.toString()
+                        val body = resp.bodyAsText()
+                        val challenge = isRealChallenge(body)
+                        val hasItems = body.contains("Small--Box") || body.contains("Posts--List")
+                        val json = "{\"gateway\":\"${jsonEscape(g)}\",\"status\":$status,\"finalUrl\":\"${jsonEscape(finalUrl)}\",\"len\":${body.length},\"challenge\":$challenge,\"hasItems\":$hasItems}"
+                        Triple(status == 200 && !challenge, finalUrl, json)
+                    } catch (e: Exception) {
+                        val json = "{\"gateway\":\"${jsonEscape(g)}\",\"status\":-1,\"finalUrl\":\"\",\"len\":0,\"challenge\":false,\"hasItems\":false,\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}"
+                        Triple(false, "", json)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val firstSuccessUrl = probes.firstOrNull { it.first }?.second
+        val activeBase = if (!firstSuccessUrl.isNullOrBlank()) {
+            runCatching {
+                val u = URI(firstSuccessUrl)
+                val portPart = if (u.port != -1 && ((u.scheme == "http" && u.port != 80) || (u.scheme == "https" && u.port != 443))) ":${u.port}" else ""
+                "${u.scheme}://${u.host}$portPart"
+            }.getOrNull()
+        } else null
+
+        var wpJsonSearchJson = "null"
+        var htmlSearchJson = "null"
+
+        if (!activeBase.isNullOrBlank()) {
+            wpJsonSearchJson = try {
+                val wpResp = scrapeClient.get("$activeBase/wp-json/wp/v2/posts?search=Breaking%20Bad&per_page=3") {
+                    header("User-Agent", UA)
+                    header("Accept", "application/json,text/html,*/*;q=0.8")
+                    header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
+                    header("Referer", "$activeBase/")
+                }
+                val wpBody = wpResp.bodyAsText()
+                val startsWithBracket = wpBody.trim().startsWith("[")
+                "{\"status\":${wpResp.status.value},\"len\":${wpBody.length},\"startsWithBracket\":$startsWithBracket}"
+            } catch (e: Exception) {
+                "{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}"
+            }
+
+            htmlSearchJson = try {
+                val htmlResp = scrapeClient.get("$activeBase/search/?query=Breaking%20Bad&type=all") {
+                    header("User-Agent", UA)
+                    header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    header("Accept-Language", "ar,en-US;q=0.7,en;q=0.3")
+                    header("Referer", "$activeBase/")
+                }
+                val htmlBody = htmlResp.bodyAsText()
+                val itemsCount = Jsoup.parse(htmlBody, activeBase).select(".Posts--List .Small--Box").size
+                "{\"status\":${htmlResp.status.value},\"len\":${htmlBody.length},\"itemsCount\":$itemsCount}"
+            } catch (e: Exception) {
+                "{\"error\":\"${jsonEscape(e.message ?: "unknown")}\"}"
+            }
+        }
+
+        val gatewaysJson = probes.joinToString(",") { it.third }
+        val activeBaseJson = if (activeBase != null) "\"${jsonEscape(activeBase)}\"" else "null"
+        call.respondText(
+            "{\"gateways\":[$gatewaysJson],\"activeBase\":$activeBaseJson,\"wpJsonSearch\":$wpJsonSearchJson,\"htmlSearch\":$htmlSearchJson}",
+            ContentType.Application.Json
+        )
     }
 
     get("/api/test-mycima") {
