@@ -76,7 +76,6 @@ fun ensureCacheSweeperStarted() {
 
 private val sourceSemaphores = mapOf(
     "arabseed" to Semaphore(6),
-    "mycima" to Semaphore(6),
     "topcinema" to Semaphore(6),
     "qisat" to Semaphore(6),
     "anslayer" to Semaphore(6)
@@ -95,7 +94,6 @@ class SourceStats {
 
 val statsMap = mapOf(
     "arabseed" to SourceStats(),
-    "mycima" to SourceStats(),
     "topcinema" to SourceStats(),
     "qisat" to SourceStats(),
     "anslayer" to SourceStats()
