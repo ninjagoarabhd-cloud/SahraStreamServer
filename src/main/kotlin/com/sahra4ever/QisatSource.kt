@@ -5,6 +5,8 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.client.statement.request
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
+import org.jsoup.nodes.Element
+import org.jsoup.parser.Parser
 import java.net.URI
 import java.net.URLDecoder
 
@@ -96,31 +98,56 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String, episode: 
         pickBestMatchUrl(query, candidates) ?: return null
     }
     var doc = Jsoup.parse(fetchHtml(targetUrl, mainUrl), targetUrl)
-    val seriesLink = doc.selectFirst("div.singleSeries .info h2 a, a[href*='/series/']")?.attr("href")
-    if (!seriesLink.isNullOrBlank() && !targetUrl.contains("/series/")) {
+    val seriesLink = doc.selectFirst("div.singleSeries .info h2 a, a[href*='/series/'], a[href*='/tvshows/']")?.attr("href")
+    if (!seriesLink.isNullOrBlank() && !targetUrl.contains("/series/") && !targetUrl.contains("/tvshows/")) {
         val fixed = absUrl(mainUrl, seriesLink)
         runCatching { doc = Jsoup.parse(fetchHtml(fixed, targetUrl), fixed); targetUrl = fixed }
     }
 
-    val epAnchors = doc.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/'], a[href*='/watch/']").filter { a ->
-        val h = absUrl(mainUrl, a.attr("href"))
-        if (h == targetUrl || h.contains("/tvshows/") || h.contains("/series/") || h.contains("/movies/")) false
-        else {
-            val t = a.text()
-            val hd = runCatching { URLDecoder.decode(a.attr("href"), "UTF-8") }.getOrDefault(a.attr("href"))
-            t.contains("الحلقة") || hd.contains("الحلقة") || hd.contains("episode-") || hd.contains("-episode-") ||
-                Regex("""حلقة\s*\d+""").find(t) != null || Regex("""[-/](\d{1,4})/?$""").find(hd) != null
+    fun extractEpAnchors(d: Document, currentTarget: String): List<Element> =
+        d.select("a[href*='/watch/episodes/'], a[href*='/episodes/'], a[href*='/episode/'], a[href*='/watch/']").filter { a ->
+            val h = absUrl(mainUrl, a.attr("href"))
+            if (h == currentTarget || h.contains("/tvshows/") || h.contains("/series/") || h.contains("/movies/")) false
+            else {
+                val t = normalizeArabicDigits(a.text())
+                val hd = normalizeArabicDigits(runCatching { URLDecoder.decode(a.attr("href"), "UTF-8") }.getOrDefault(a.attr("href")))
+                t.contains("الحلقة") || hd.contains("الحلقة") || hd.contains("episode-") || hd.contains("-episode-") ||
+                    Regex("""حلقة\s*\d+""").find(t) != null || Regex("""[-/](\d{1,4})/?$""").find(hd) != null
+            }
+        }
+
+    fun findEpTarget(anchors: List<Element>): String? {
+        if (episode == null) return null
+        return anchors.map { a ->
+            val hd = normalizeArabicDigits(runCatching { URLDecoder.decode(a.attr("href"), "UTF-8") }.getOrDefault(a.attr("href")))
+            val txt = normalizeArabicDigits(a.text())
+            val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""(?:الحلقة|حلقة|episode|ep)[-\s]*(\d+)""", RegexOption.IGNORE_CASE).find(txt)?.groupValues?.get(1)?.toIntOrNull()
+                ?: Regex("""[-/](\d{1,4})/?$""").find(hd)?.groupValues?.get(1)?.toIntOrNull()
+            num to absUrl(mainUrl, a.attr("href"))
+        }.firstOrNull { it.first == episode }?.second
+    }
+
+    var epAnchors = extractEpAnchors(doc, targetUrl)
+    var epTarget = findEpTarget(epAnchors)
+    if (episode != null && epTarget == null && !targetUrl.contains("/series/")) {
+        val fallbackSeriesLink = doc.selectFirst("div.singleSeries .info h2 a, a[href*='/series/'], a[href*='/tvshows/']")?.attr("href")
+        if (!fallbackSeriesLink.isNullOrBlank()) {
+            val fixed = absUrl(mainUrl, fallbackSeriesLink)
+            if (fixed != targetUrl) {
+                runCatching {
+                    doc = Jsoup.parse(fetchHtml(fixed, targetUrl), fixed)
+                    targetUrl = fixed
+                    epAnchors = extractEpAnchors(doc, targetUrl)
+                    epTarget = findEpTarget(epAnchors)
+                }
+            }
         }
     }
+
     val isSeries = epAnchors.isNotEmpty() ||
         doc.select("article.postEp, div.postEp, a.ep-item").isNotEmpty() ||
         targetUrl.contains("/series/") || targetUrl.contains("/yeni-show/") || targetUrl.contains("/tvshows/")
-    val epTarget = if (episode != null) epAnchors.map { a ->
-        val hd = runCatching { URLDecoder.decode(a.attr("href"), "UTF-8") }.getOrDefault(a.attr("href"))
-        val num = Regex("""(?:الحلقة|حلقة|episode|ep)[-\\s]*(\\d+)""", RegexOption.IGNORE_CASE).find(hd)?.groupValues?.get(1)?.toIntOrNull()
-            ?: Regex("""[-/](\\d{1,4})/?$""").find(hd)?.groupValues?.get(1)?.toIntOrNull()
-        num to absUrl(mainUrl, a.attr("href"))
-    }.firstOrNull { it.first == episode }?.second else null
     val episodeUrl = if (isSeries) {
         epTarget ?: epAnchors.map { absUrl(mainUrl, it.attr("href")) }.distinct().firstOrNull()
             ?: doc.select("article.postEp a, div.postEp a, a.ep-item").mapNotNull { a ->
@@ -141,6 +168,7 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String, episode: 
     val seeHtml = if (seeUrl != episodeUrl) runCatching { fetchHtml(seeUrl, episodeUrl) }.getOrNull().orEmpty() else epHtmlRaw
     val seeDoc = Jsoup.parse(seeHtml, seeUrl)
     val minePages = listOf(epDoc to episodeUrl, seeDoc to seeUrl)
+    val trustedHosts = listOf("cdnplus", "streamwish", "streamruby", "streamhg", "vidoba", "vidspeed", "anafast")
 
     for ((pg, pgUrl) in minePages) {
         val pageHtml = if (pgUrl == seeUrl) seeHtml else epHtmlRaw
@@ -148,6 +176,17 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String, episode: 
         val themeEmbedBase = Regex("""cl_theme\s*=\s*\{\s*"embed"\s*:\s*"([^"]+)"""").find(pageHtml)?.groupValues?.get(1)
             ?.replace("\\/", "/") ?: (mainUrl.trimEnd('/') + "/")
         val cands = mutableListOf<String>()
+        pg.select("ul.serversList li").forEach { el ->
+            el.selectFirst("noscript")?.html()?.takeIf { it.isNotBlank() }?.let { noscriptHtml ->
+                val nDoc = Jsoup.parse(noscriptHtml, pgUrl)
+                nDoc.select("iframe[src]").forEach { f ->
+                    val s = absUrl(pgUrl, f.attr("src"))
+                    if (s.startsWith("http")) cands.add(s)
+                }
+            }
+            val dataSrc = Parser.unescapeEntities(el.attr("data-src"), false).trim()
+            if (dataSrc.startsWith("http")) cands.add(dataSrc)
+        }
         pg.select("[data-post]").forEach { el ->
             val post = el.attr("data-post").trim(); val nume = el.attr("data-nume").trim()
             val type = el.attr("data-type").trim().lowercase()
@@ -159,15 +198,27 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String, episode: 
         }
         pg.select("iframe[src]").forEach { f -> val s = f.absUrl("src"); if (s.startsWith("http")) cands.add(s) }
         pg.select("[data-src],[data-embed],[data-link],[data-watch],[data-server]").forEach { el ->
-            listOf(el.attr("data-src"), el.attr("data-embed"), el.attr("data-link"), el.attr("data-watch"), el.attr("data-server"))
-                .forEach { v -> if (v.trim().startsWith("http")) cands.add(v.trim()) }
+            listOf(
+                Parser.unescapeEntities(el.attr("data-src"), false),
+                el.attr("data-embed"),
+                el.attr("data-link"),
+                el.attr("data-watch"),
+                el.attr("data-server")
+            ).forEach { v -> if (v.trim().startsWith("http")) cands.add(v.trim()) }
         }
         Regex("""https?://[^\s"'<>]+\.m3u8[^\s"'<>]*""").findAll(pageHtml).take(3).forEach { cands.add(it.value) }
-        Regex("""https?://[^\s"'<>]+\.mp4[^\s"'<>]*""").findAll(pageHtml).take(3).forEach { cands.add(it.value) }
-        for (c in cands.distinct()) {
+        val sortedCands = cands.distinct().sortedBy { url ->
+            val u = url.lowercase()
+            when {
+                trustedHosts.any { u.contains(it) } -> 0
+                u.contains("vdesk") -> 2
+                else -> 1
+            }
+        }
+        for (c in sortedCands) {
             resolveStaticHost(c, pgUrl, "qisat")?.let { return it }
         }
-        for (c in cands.distinct().take(8)) {
+        for (c in sortedCands.take(8)) {
             runCatching {
                 val html = fetchHtml(c, pgUrl)
                 if (!isRealChallenge(html) && html.length > 200) {
