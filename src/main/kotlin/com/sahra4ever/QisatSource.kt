@@ -3,6 +3,9 @@ package com.sahra4ever
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import io.ktor.client.statement.request
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
@@ -16,35 +19,41 @@ private var cachedQisatBase: Pair<String, Long>? = null
 suspend fun resolveQisatBase(): String {
     val now = System.currentTimeMillis()
     cachedQisatBase?.let { (b, ts) -> if (now - ts < 600_000) return b }
-    for (g in QISAT_GATEWAYS) {
-        try {
-            val resp = httpClient.get("$g/") { header("User-Agent", UA) }
-            if (resp.status.value != 200) continue
-            val body = resp.bodyAsText()
-            if (body.length < 5000 || isRealChallenge(body)) continue
-            val host = try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
-            cachedQisatBase = host to now
-            return host
-        } catch (_: Exception) {}
+    val results = coroutineScope {
+        QISAT_GATEWAYS.map { g ->
+            async {
+                try {
+                    val resp = httpClient.get("$g/") { header("User-Agent", UA) }
+                    if (resp.status.value != 200) return@async null
+                    val body = resp.bodyAsText()
+                    if (body.length < 5000 || isRealChallenge(body)) return@async null
+                    try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+                } catch (_: Exception) { null }
+            }
+        }.awaitAll()
     }
-    throw IllegalStateException("QISAT_ALL_GATEWAYS_FAILED")
+    val host = results.firstOrNull { it != null } ?: throw IllegalStateException("QISAT_ALL_GATEWAYS_FAILED")
+    cachedQisatBase = host to now
+    return host
 }
 
 private var cachedQisatBases: Pair<List<String>, Long>? = null
 suspend fun qisatBases(): List<String> {
     val now = System.currentTimeMillis()
     cachedQisatBases?.let { (b, ts) -> if (now - ts < 600_000) return b }
-    val out = mutableListOf<String>()
-    for (g in QISAT_GATEWAYS) {
-        try {
-            val resp = httpClient.get("$g/") { header("User-Agent", UA) }
-            if (resp.status.value != 200) continue
-            val body = resp.bodyAsText()
-            if (body.length < 5000 || isRealChallenge(body)) continue
-            val host = try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
-            if (!out.contains(host)) out.add(host)
-        } catch (_: Exception) {}
-    }
+    val out = coroutineScope {
+        QISAT_GATEWAYS.map { g ->
+            async {
+                try {
+                    val resp = httpClient.get("$g/") { header("User-Agent", UA) }
+                    if (resp.status.value != 200) return@async null
+                    val body = resp.bodyAsText()
+                    if (body.length < 5000 || isRealChallenge(body)) return@async null
+                    try { URI(resp.request.url.toString()).let { "${it.scheme}://${it.host}" } } catch (_: Exception) { g }
+                } catch (_: Exception) { null }
+            }
+        }.awaitAll()
+    }.filterNotNull().distinct()
     cachedQisatBases = out to now
     return out
 }
@@ -162,10 +171,15 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String, episode: 
             ?: targetUrl
     } else targetUrl
 
-    val epHtmlRaw = runCatching { fetchHtml(episodeUrl, targetUrl) }.getOrNull().orEmpty()
-    val epDoc = Jsoup.parse(epHtmlRaw, episodeUrl)
     val seeUrl = if (episodeUrl.endsWith("/see/")) episodeUrl else episodeUrl.trimEnd('/') + "/see/"
-    val seeHtml = if (seeUrl != episodeUrl) runCatching { fetchHtml(seeUrl, episodeUrl) }.getOrNull().orEmpty() else epHtmlRaw
+    val (epHtmlRaw, seeHtml) = coroutineScope {
+        val epDef = async { runCatching { fetchHtml(episodeUrl, targetUrl) }.getOrNull().orEmpty() }
+        val seeDef = if (seeUrl != episodeUrl) async { runCatching { fetchHtml(seeUrl, episodeUrl) }.getOrNull().orEmpty() } else null
+        val epRes = epDef.await()
+        val seeRes = seeDef?.await() ?: epRes
+        epRes to seeRes
+    }
+    val epDoc = Jsoup.parse(epHtmlRaw, episodeUrl)
     val seeDoc = Jsoup.parse(seeHtml, seeUrl)
     val minePages = listOf(epDoc to episodeUrl, seeDoc to seeUrl)
     val trustedHosts = listOf("cdnplus", "streamwish", "streamruby", "streamhg", "vidoba", "vidspeed", "anafast")
@@ -215,7 +229,21 @@ private suspend fun resolveQisatOnBase(mainUrl: String, query: String, episode: 
                 else -> 1
             }
         }
+        val parallelTrusted = sortedCands.filter { url ->
+            val u = url.lowercase()
+            trustedHosts.any { u.contains(it) }
+        }.take(3)
+        if (parallelTrusted.isNotEmpty()) {
+            val parallelHits = coroutineScope {
+                parallelTrusted.map { c ->
+                    async { runCatching { resolveStaticHost(c, pgUrl, "qisat") }.getOrNull() }
+                }.awaitAll()
+            }
+            parallelHits.firstOrNull { it != null }?.let { return it }
+        }
+        val parallelSet = parallelTrusted.toSet()
         for (c in sortedCands) {
+            if (c in parallelSet) continue
             resolveStaticHost(c, pgUrl, "qisat")?.let { return it }
         }
         for (c in sortedCands.take(8)) {
