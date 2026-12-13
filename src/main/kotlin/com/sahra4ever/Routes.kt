@@ -12,12 +12,25 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Base64
+
+private const val DEFAULT_DYNAMIC_ROW_TITLE = ""
+private const val DEFAULT_DYNAMIC_ROW_IDS = ""
+private const val DYNAMIC_ROW_CACHE_TTL_MS = 3_600_000L
+
+private var dynamicRowCacheKey: String? = null
+private var dynamicRowCacheJson: String? = null
+private var dynamicRowCacheTs: Long = 0L
 
 private suspend fun respondWithResolveHeaders(call: ApplicationCall, outcome: ResolveOutcome) {
     call.response.header("X-Cache", outcome.cacheStatus)
@@ -162,6 +175,79 @@ private suspend fun resolveArabSeedWatch(
 fun Routing.registerApiRoutes() {
     registerTitleMatchRoute()
     get("/") { call.respondText("Sahra4Ever Server Running 🚀\nCurrent base: $BASE") }
+
+    get("/api/home-dynamic") {
+        val title = System.getenv("DYNAMIC_ROW_TITLE")?.trim().takeIf { !it.isNullOrBlank() } ?: DEFAULT_DYNAMIC_ROW_TITLE
+        val idsRaw = System.getenv("DYNAMIC_ROW_IDS")?.trim().takeIf { !it.isNullOrBlank() } ?: DEFAULT_DYNAMIC_ROW_IDS
+        val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
+        val emptyJson = "{\"enabled\":false,\"title\":\"\",\"items\":[]}"
+
+        if (title.isBlank() || idsRaw.isBlank()) {
+            call.respondText(emptyJson, ContentType.Application.Json)
+            return@get
+        }
+
+        val cacheKey = "$title|$idsRaw"
+        val now = System.currentTimeMillis()
+        if (!refresh && dynamicRowCacheKey == cacheKey && dynamicRowCacheJson != null && (now - dynamicRowCacheTs) < DYNAMIC_ROW_CACHE_TTL_MS) {
+            call.respondText(dynamicRowCacheJson!!, ContentType.Application.Json)
+            return@get
+        }
+
+        val entries = idsRaw.split(",")
+            .mapNotNull { raw ->
+                val token = raw.trim()
+                if (token.isEmpty()) return@mapNotNull null
+                val parts = token.split(":", limit = 2)
+                val (mediaType, idStr) = if (parts.size == 2) {
+                    val mt = parts[0].trim().lowercase().let { if (it == "tv") "tv" else "movie" }
+                    mt to parts[1].trim()
+                } else {
+                    "movie" to token
+                }
+                val id = idStr.toIntOrNull() ?: return@mapNotNull null
+                mediaType to id
+            }
+            .distinct()
+            .take(30)
+
+        if (entries.isEmpty()) {
+            call.respondText(emptyJson, ContentType.Application.Json)
+            return@get
+        }
+
+        val items = coroutineScope {
+            entries.map { (mediaType, id) ->
+                async {
+                    runCatching {
+                        val url = "https://api.themoviedb.org/3/$mediaType/$id?api_key=26097366152d7131fde0f53b80ee37de&language=en-US"
+                        val resp = httpClient.get(url) { header("Accept", "application/json") }
+                        if (resp.status.value != 200) return@runCatching null
+                        val obj = Json.parseToJsonElement(resp.bodyAsText()).jsonObject
+                        val posterPath = obj["poster_path"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+                            ?: return@runCatching null
+                        val itemTitle = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+                            ?: obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+                            ?: ""
+                        val backdropPath = obj["backdrop_path"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+                            ?: ""
+                        val voteAverage = obj["vote_average"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+                        "{\"id\":$id,\"mediaType\":\"${jsonEscape(mediaType)}\",\"title\":\"${jsonEscape(itemTitle)}\",\"posterPath\":\"${jsonEscape(posterPath)}\",\"backdropPath\":\"${jsonEscape(backdropPath)}\",\"voteAverage\":$voteAverage}"
+                    }.getOrNull()
+                }
+            }.awaitAll().filterNotNull()
+        }
+
+        val resultJson = if (items.isEmpty()) {
+            emptyJson
+        } else {
+            "{\"enabled\":true,\"title\":\"${jsonEscape(title)}\",\"items\":[${items.joinToString(",")}]}"
+        }
+        dynamicRowCacheKey = cacheKey
+        dynamicRowCacheJson = resultJson
+        dynamicRowCacheTs = System.currentTimeMillis()
+        call.respondText(resultJson, ContentType.Application.Json)
+    }
 
     get("/api/resolve") {
         try {
