@@ -673,7 +673,22 @@ private fun orderSiblingsWithTmdb(
         entry.copy(seasonIdx = matchedIdx)
     }
 
+    val usedIdx = indexed.mapNotNull { entry ->
+        entry.seasonIdx.takeIf { it != Int.MAX_VALUE }
+    }.toMutableSet()
+    var nextIdx = 1
+
     return indexed
+        .sortedWith(compareBy<AnslayerSeasonEntry> { it.seasonIdx }.thenBy { it.minEpisodeId })
+        .map { entry ->
+            if (entry.seasonIdx != Int.MAX_VALUE) {
+                entry
+            } else {
+                while (usedIdx.contains(nextIdx)) nextIdx++
+                usedIdx.add(nextIdx)
+                entry.copy(seasonIdx = nextIdx++)
+            }
+        }
         .sortedWith(compareBy<AnslayerSeasonEntry> { it.seasonIdx }.thenBy { it.minEpisodeId })
 }
 
