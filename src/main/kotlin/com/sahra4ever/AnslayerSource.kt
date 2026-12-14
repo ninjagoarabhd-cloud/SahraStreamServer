@@ -23,6 +23,7 @@ import kotlin.math.min
 private val ANSLAYER_SEEDS = listOf("https://anslayer.com", "https://a-reslayer.com")
 private const val ANSLAYER_BASE_TTL_MS = 10L * 60L * 1000L
 private const val ANSLAYER_ALIAS_TTL_MS = 7L * 24L * 60L * 60L * 1000L
+private const val ANIME_RELATIONS_TTL_MS = 24L * 60L * 60L * 1000L
 private const val TMDB_API_KEY = "26097366152d7131fde0f53b80ee37de"
 private const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
 
@@ -78,6 +79,7 @@ private val anslayerBridgeCache = ConcurrentHashMap<String, AnslayerSeriesBridge
 private val anslayerTmdbCache = ConcurrentHashMap<String, TmdbAnimeInfo>()
 private val anslayerAniListCache = ConcurrentHashMap<String, AniListAnimeInfo>()
 private val anslayerSequelChainCache = ConcurrentHashMap<Int, List<List<String>>>()
+private val animeRelationsCache = ConcurrentHashMap<String, Pair<String, Long>>()
 
 fun sweepAnslayerCaches(now: Long): Int {
     var removed = 0
@@ -371,6 +373,148 @@ private suspend fun fetchAniListSequelChain(
 
     anslayerSequelChainCache[startId] = chain
     return chain
+}
+
+suspend fun resolveAnimeRelationsJson(query: String): String {
+    val cleaned = cleanAnslayerQuery(query)
+    if (cleaned.isBlank()) return "{\"items\":[]}"
+    val cacheKey = normalizeTitle(cleaned)
+    val now = System.currentTimeMillis()
+    animeRelationsCache[cacheKey]?.let { (cachedJson, ts) ->
+        if (now - ts < ANIME_RELATIONS_TTL_MS) return cachedJson
+    }
+
+    val gql = """
+        query (${'$'}search: String) {
+          Media(search: ${'$'}search, type: ANIME) {
+            relations {
+              edges {
+                relationType
+                node {
+                  id
+                  type
+                  format
+                  title { romaji english native }
+                  coverImage { large }
+                }
+              }
+            }
+          }
+        }
+    """.trimIndent()
+
+    val payload = buildJsonObject {
+        put("query", gql)
+        putJsonObject("variables") {
+            put("search", cleaned)
+        }
+    }.toString()
+
+    val respBody = runCatching {
+        httpClient.post(ANILIST_GRAPHQL_URL) {
+            header("Content-Type", "application/json")
+            header("Accept", "application/json")
+            header("User-Agent", UA)
+            setBody(payload)
+        }.bodyAsText()
+    }.getOrNull().orEmpty()
+    if (respBody.isBlank()) return "{\"items\":[]}"
+
+    val edges = runCatching {
+        Json.parseToJsonElement(respBody).jsonObject["data"]?.jsonObject
+            ?.get("Media")?.jsonObject
+            ?.get("relations")?.jsonObject
+            ?.get("edges")?.jsonArray
+    }.getOrNull() ?: return "{\"items\":[]}"
+
+    val allowedRelations = setOf("PREQUEL", "SEQUEL", "SIDE_STORY", "SPIN_OFF")
+    val allowedFormats = setOf("MOVIE", "OVA", "SPECIAL")
+
+    data class RelCandidate(
+        val relationType: String,
+        val format: String,
+        val title: String,
+        val coverLarge: String,
+        val label: String
+    )
+
+    val candidates = edges.mapNotNull { edgeEl ->
+        val edge = runCatching { edgeEl.jsonObject }.getOrNull() ?: return@mapNotNull null
+        val relType = edge["relationType"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val node = edge["node"]?.jsonObject ?: return@mapNotNull null
+        val nodeType = node["type"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        if (nodeType != "ANIME") return@mapNotNull null
+        val format = node["format"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        if (relType !in allowedRelations && format !in allowedFormats) return@mapNotNull null
+        val titleObj = node["title"]?.jsonObject
+        val relTitle = titleObj?.get("english")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: titleObj?.get("romaji")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: titleObj?.get("native")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            ?: return@mapNotNull null
+        val coverLarge = node["coverImage"]?.jsonObject?.get("large")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val label = when {
+            format == "MOVIE" -> "فيلم"
+            format == "OVA" -> "أوفا"
+            format == "SPECIAL" -> "خاص"
+            relType == "PREQUEL" -> "السابق"
+            relType == "SEQUEL" -> "التالي"
+            relType == "SIDE_STORY" -> "قصة جانبية"
+            else -> "مرتبط"
+        }
+        RelCandidate(relType, format, relTitle, coverLarge, label)
+    }.take(8)
+
+    if (candidates.isEmpty()) return "{\"items\":[]}"
+
+    val resolvedItems = coroutineScope {
+        candidates.map { cand ->
+            async {
+                runCatching {
+                    val matched = matchSourceTitleDetailed(cand.title, "anime")
+                    val tmdbId = matched.tmdbId ?: return@runCatching null
+                    val preferredType = if (cand.format == "MOVIE") "movie" else "tv"
+                    val fallbackType = if (preferredType == "movie") "tv" else "movie"
+
+                    suspend fun fetchTmdbDetails(mt: String): kotlinx.serialization.json.JsonObject? {
+                        val r = httpClient.get("https://api.themoviedb.org/3/$mt/$tmdbId?api_key=$TMDB_API_KEY&language=en-US") {
+                            header("Accept", "application/json"); header("User-Agent", UA)
+                        }
+                        if (r.status.value != 200) return null
+                        return runCatching { Json.parseToJsonElement(r.bodyAsText()).jsonObject }.getOrNull()
+                    }
+
+                    var finalType = preferredType
+                    var tmdbObj = fetchTmdbDetails(preferredType)
+                    if (tmdbObj == null) {
+                        tmdbObj = fetchTmdbDetails(fallbackType)
+                        if (tmdbObj != null) finalType = fallbackType
+                    }
+
+                    val posterPath = tmdbObj?.get("poster_path")?.jsonPrimitive?.contentOrNull
+                        ?.takeIf { it.isNotBlank() && it != "null" }
+                    val posterUrl = if (posterPath != null) {
+                        "https://image.tmdb.org/t/p/w500$posterPath"
+                    } else {
+                        cand.coverLarge
+                    }
+                    if (posterUrl.isBlank()) return@runCatching null
+
+                    val displayTitle = tmdbObj?.get("title")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        ?: tmdbObj?.get("name")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                        ?: cand.title
+
+                    val itemJson = "{\"id\":$tmdbId,\"mediaType\":\"${jsonEscape(finalType)}\",\"title\":\"${jsonEscape(displayTitle)}\",\"posterUrl\":\"${jsonEscape(posterUrl)}\",\"relationLabel\":\"${jsonEscape(cand.label)}\"}"
+                    "${finalType}_$tmdbId" to itemJson
+                }.getOrNull()
+            }
+        }.awaitAll().filterNotNull().distinctBy { it.first }.map { it.second }
+    }
+
+    val resultJson = "{\"items\":[${resolvedItems.joinToString(",")}]}"
+    if (cacheKey.isNotBlank()) {
+        animeRelationsCache[cacheKey] = resultJson to System.currentTimeMillis()
+    }
+    return resultJson
 }
 
 private fun parseTmdbSeasons(tvJson: String): List<TmdbSeasonInfo> {
