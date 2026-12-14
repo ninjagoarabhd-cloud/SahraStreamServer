@@ -176,6 +176,13 @@ fun Routing.registerApiRoutes() {
     registerTitleMatchRoute()
     get("/") { call.respondText("Sahra4Ever Server Running 🚀\nCurrent base: $BASE") }
 
+    get("/api/anime-relations") {
+        val name = call.request.queryParameters["name"].orEmpty()
+        if (name.isBlank()) { call.respondText("{\"items\":[]}", ContentType.Application.Json); return@get }
+        val json = runCatching { resolveAnimeRelationsJson(name) }.getOrDefault("{\"items\":[]}")
+        call.respondText(json, ContentType.Application.Json)
+    }
+
     get("/api/home-dynamic") {
         val title = System.getenv("DYNAMIC_ROW_TITLE")?.trim().takeIf { !it.isNullOrBlank() } ?: DEFAULT_DYNAMIC_ROW_TITLE
         val idsRaw = System.getenv("DYNAMIC_ROW_IDS")?.trim().takeIf { !it.isNullOrBlank() } ?: DEFAULT_DYNAMIC_ROW_IDS
