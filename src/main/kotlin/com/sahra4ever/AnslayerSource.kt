@@ -3,12 +3,18 @@ package com.sahra4ever
 import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import io.ktor.client.statement.request
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
@@ -18,6 +24,7 @@ private val ANSLAYER_SEEDS = listOf("https://anslayer.com", "https://a-reslayer.
 private const val ANSLAYER_BASE_TTL_MS = 10L * 60L * 1000L
 private const val ANSLAYER_ALIAS_TTL_MS = 7L * 24L * 60L * 60L * 1000L
 private const val TMDB_API_KEY = "26097366152d7131fde0f53b80ee37de"
+private const val ANILIST_GRAPHQL_URL = "https://graphql.anilist.co"
 
 @Volatile private var cachedAnslayerBase: String? = null
 @Volatile private var cachedAnslayerBaseTs: Long = 0L
@@ -53,6 +60,14 @@ private data class TmdbAnimeInfo(
     val ts: Long
 )
 
+data class AniListAnimeInfo(
+    val id: Int,
+    val variants: List<String>,
+    val firstSequelId: Int?,
+    val firstSequelTitles: List<String>,
+    val ts: Long
+)
+
 private data class SeasonPickResult(
     val entry: AnslayerSeasonEntry?,
     val localEp: Int,
@@ -61,6 +76,8 @@ private data class SeasonPickResult(
 
 private val anslayerBridgeCache = ConcurrentHashMap<String, AnslayerSeriesBridge>()
 private val anslayerTmdbCache = ConcurrentHashMap<String, TmdbAnimeInfo>()
+private val anslayerAniListCache = ConcurrentHashMap<String, AniListAnimeInfo>()
+private val anslayerSequelChainCache = ConcurrentHashMap<Int, List<List<String>>>()
 
 fun sweepAnslayerCaches(now: Long): Int {
     var removed = 0
@@ -75,6 +92,13 @@ fun sweepAnslayerCaches(now: Long): Int {
     while (tmdbIt.hasNext()) {
         if (now - tmdbIt.next().value.ts >= ANSLAYER_ALIAS_TTL_MS) {
             tmdbIt.remove()
+            removed++
+        }
+    }
+    val aniIt = anslayerAniListCache.entries.iterator()
+    while (aniIt.hasNext()) {
+        if (now - aniIt.next().value.ts >= ANSLAYER_ALIAS_TTL_MS) {
+            aniIt.remove()
             removed++
         }
     }
@@ -187,6 +211,168 @@ fun ansDecryptStreams(body: String): List<String> {
     return Regex(""""file"\s*:\s*"([^"]+)"""").findAll(json).map { it.groupValues[1].replace("\\/", "/") }.toList()
 }
 
+private fun extractFirstSequelFromMedia(mediaObj: kotlinx.serialization.json.JsonObject): Pair<Int?, List<String>> {
+    val edges = mediaObj["relations"]?.jsonObject?.get("edges")?.jsonArray ?: return null to emptyList()
+    for (edgeEl in edges) {
+        val edge = runCatching { edgeEl.jsonObject }.getOrNull() ?: continue
+        val relType = edge["relationType"]?.jsonPrimitive?.contentOrNull ?: continue
+        if (relType != "SEQUEL") continue
+        val node = edge["node"]?.jsonObject ?: continue
+        val type = node["type"]?.jsonPrimitive?.contentOrNull
+        val format = node["format"]?.jsonPrimitive?.contentOrNull
+        if (type != "ANIME" || format == "MOVIE") continue
+        val seqId = node["id"]?.jsonPrimitive?.intOrNull ?: continue
+        val titleObj = node["title"]?.jsonObject
+        val seqTitles = listOfNotNull(
+            titleObj?.get("romaji")?.jsonPrimitive?.contentOrNull,
+            titleObj?.get("english")?.jsonPrimitive?.contentOrNull,
+            titleObj?.get("native")?.jsonPrimitive?.contentOrNull
+        ).map { cleanAnslayerQuery(it) }.filter { it.isNotBlank() }.distinct()
+        return seqId to seqTitles
+    }
+    return null to emptyList()
+}
+
+private suspend fun fetchAniListAnimeInfo(cleanedQuery: String, aliasKey: String): AniListAnimeInfo? {
+    val now = System.currentTimeMillis()
+    anslayerAniListCache[aliasKey]?.let { cached ->
+        if (now - cached.ts < ANSLAYER_ALIAS_TTL_MS) return cached
+    }
+    val gql = """
+        query (${'$'}search: String) {
+          Media(search: ${'$'}search, type: ANIME) {
+            id
+            title { romaji english native }
+            synonyms
+            relations {
+              edges {
+                relationType
+                node {
+                  id
+                  type
+                  format
+                  title { romaji english native }
+                }
+              }
+            }
+          }
+        }
+    """.trimIndent()
+    val payload = buildJsonObject {
+        put("query", gql)
+        putJsonObject("variables") {
+            put("search", cleanedQuery)
+        }
+    }.toString()
+
+    val respBody = runCatching {
+        httpClient.post(ANILIST_GRAPHQL_URL) {
+            header("Content-Type", "application/json")
+            header("Accept", "application/json")
+            header("User-Agent", UA)
+            setBody(payload)
+        }.bodyAsText()
+    }.getOrNull().orEmpty()
+    if (respBody.isBlank()) return null
+
+    val mediaObj = runCatching {
+        Json.parseToJsonElement(respBody).jsonObject["data"]?.jsonObject?.get("Media")?.jsonObject
+    }.getOrNull() ?: return null
+
+    val id = mediaObj["id"]?.jsonPrimitive?.intOrNull ?: return null
+    val titleObj = mediaObj["title"]?.jsonObject
+    val baseTitles = listOfNotNull(
+        titleObj?.get("romaji")?.jsonPrimitive?.contentOrNull,
+        titleObj?.get("english")?.jsonPrimitive?.contentOrNull,
+        titleObj?.get("native")?.jsonPrimitive?.contentOrNull
+    )
+    val synonyms = mediaObj["synonyms"]?.jsonArray?.mapNotNull {
+        runCatching { it.jsonPrimitive.contentOrNull }.getOrNull()
+    }.orEmpty()
+
+    val variants = (baseTitles + synonyms)
+        .map { cleanAnslayerQuery(it) }
+        .filter { it.isNotBlank() }
+        .distinct()
+
+    val (firstSequelId, firstSequelTitles) = extractFirstSequelFromMedia(mediaObj)
+    val info = AniListAnimeInfo(
+        id = id,
+        variants = variants,
+        firstSequelId = firstSequelId,
+        firstSequelTitles = firstSequelTitles,
+        ts = now
+    )
+    if (aliasKey.isNotBlank()) anslayerAniListCache[aliasKey] = info
+    return info
+}
+
+private suspend fun fetchAniListSequelChain(
+    startId: Int,
+    firstSequelId: Int?,
+    firstSequelTitles: List<String>,
+    maxSteps: Int = 4
+): List<List<String>> {
+    anslayerSequelChainCache[startId]?.let { return it }
+    val chain = mutableListOf<List<String>>()
+    if (firstSequelId == null) {
+        anslayerSequelChainCache[startId] = chain
+        return chain
+    }
+    if (firstSequelTitles.isNotEmpty()) {
+        chain.add(firstSequelTitles)
+    }
+
+    val gql = """
+        query (${'$'}id: Int) {
+          Media(id: ${'$'}id, type: ANIME) {
+            id
+            relations {
+              edges {
+                relationType
+                node {
+                  id
+                  type
+                  format
+                  title { romaji english native }
+                }
+              }
+            }
+          }
+        }
+    """.trimIndent()
+
+    val visited = mutableSetOf(startId, firstSequelId)
+    var currentId: Int = firstSequelId
+    while (chain.size < maxSteps) {
+        val payload = buildJsonObject {
+            put("query", gql)
+            putJsonObject("variables") {
+                put("id", currentId)
+            }
+        }.toString()
+        val respBody = runCatching {
+            httpClient.post(ANILIST_GRAPHQL_URL) {
+                header("Content-Type", "application/json")
+                header("Accept", "application/json")
+                header("User-Agent", UA)
+                setBody(payload)
+            }.bodyAsText()
+        }.getOrNull().orEmpty()
+        if (respBody.isBlank()) break
+        val mediaObj = runCatching {
+            Json.parseToJsonElement(respBody).jsonObject["data"]?.jsonObject?.get("Media")?.jsonObject
+        }.getOrNull() ?: break
+        val (nextId, nextTitles) = extractFirstSequelFromMedia(mediaObj)
+        if (nextId == null || !visited.add(nextId) || nextTitles.isEmpty()) break
+        chain.add(nextTitles)
+        currentId = nextId
+    }
+
+    anslayerSequelChainCache[startId] = chain
+    return chain
+}
+
 private fun parseTmdbSeasons(tvJson: String): List<TmdbSeasonInfo> {
     val root = runCatching { Json.parseToJsonElement(tvJson).jsonObject }.getOrNull() ?: return emptyList()
     val seasonsArr = root["seasons"]?.jsonArray ?: return emptyList()
@@ -229,16 +415,23 @@ private suspend fun fetchTmdbAnimeInfo(cleanedQuery: String, aliasKey: String): 
     }
     if (pickedId == null) return null
 
-    val enDetails = runCatching {
-        httpClient.get("https://api.themoviedb.org/3/$pickedType/$pickedId?api_key=$TMDB_API_KEY&language=en-US") {
-            header("Accept", "application/json"); header("User-Agent", UA)
-        }.bodyAsText()
-    }.getOrNull().orEmpty()
-    val arDetails = runCatching {
-        httpClient.get("https://api.themoviedb.org/3/$pickedType/$pickedId?api_key=$TMDB_API_KEY&language=ar-SA") {
-            header("Accept", "application/json"); header("User-Agent", UA)
-        }.bodyAsText()
-    }.getOrNull().orEmpty()
+    val (enDetails, arDetails) = coroutineScope {
+        val enDef = async {
+            runCatching {
+                httpClient.get("https://api.themoviedb.org/3/$pickedType/$pickedId?api_key=$TMDB_API_KEY&language=en-US") {
+                    header("Accept", "application/json"); header("User-Agent", UA)
+                }.bodyAsText()
+            }.getOrNull().orEmpty()
+        }
+        val arDef = async {
+            runCatching {
+                httpClient.get("https://api.themoviedb.org/3/$pickedType/$pickedId?api_key=$TMDB_API_KEY&language=ar-SA") {
+                    header("Accept", "application/json"); header("User-Agent", UA)
+                }.bodyAsText()
+            }.getOrNull().orEmpty()
+        }
+        enDef.await() to arDef.await()
+    }
 
     val enObj = if (enDetails.isNotBlank()) runCatching { Json.parseToJsonElement(enDetails).jsonObject }.getOrNull() else null
     val arObj = if (arDetails.isNotBlank()) runCatching { Json.parseToJsonElement(arDetails).jsonObject }.getOrNull() else null
@@ -418,7 +611,7 @@ private suspend fun buildAnslayerBridgeForQuery(
     tmdbSeasonsProvider: suspend () -> List<TmdbSeasonInfo>
 ): Pair<AnslayerSeriesBridge, Map<String, String>>? {
     val now = System.currentTimeMillis()
-    val detailsMemo = mutableMapOf<String, String>()
+    val detailsMemo = ConcurrentHashMap<String, String>()
 
     val overrideId = ANSLAYER_OVERRIDES[searchQuery] ?: ANSLAYER_OVERRIDES[cacheKey]
     val pairs = fetchAnslayerCandidates(api, searchQuery)
@@ -447,14 +640,18 @@ private suspend fun buildAnslayerBridgeForQuery(
         }
     }.distinctBy { it.first }
 
-    val entriesWithMeta = siblingPairs.mapNotNull { (sibId, sibName) ->
-        val dBody = fetchAnslayerDetails(api, cid, csec, sibId)
-        if (dBody.isBlank()) return@mapNotNull null
-        detailsMemo[sibId] = dBody
-        val eps = parseAnslayerEpisodes(dBody)
-        val maxEp = eps.mapNotNull { it.first }.maxOrNull() ?: 0
-        val minEpId = extractMinEpisodeId(dBody)
-        AnslayerSeasonEntry(sibId, sibName, maxEp, minEpId)
+    val entriesWithMeta = coroutineScope {
+        siblingPairs.map { (sibId, sibName) ->
+            async {
+                val dBody = fetchAnslayerDetails(api, cid, csec, sibId)
+                if (dBody.isBlank()) return@async null
+                detailsMemo[sibId] = dBody
+                val eps = parseAnslayerEpisodes(dBody)
+                val maxEp = eps.mapNotNull { it.first }.maxOrNull() ?: 0
+                val minEpId = extractMinEpisodeId(dBody)
+                AnslayerSeasonEntry(sibId, sibName, maxEp, minEpId)
+            }
+        }.awaitAll().filterNotNull()
     }
     if (entriesWithMeta.isEmpty()) return null
 
@@ -513,19 +710,25 @@ private suspend fun resolveAnslayerBridge(
         return it
     }
 
-    val tmdbInfo = cachedTmdbInfo ?: fetchTmdbAnimeInfo(cleanedQuery, aliasKey).also { cachedTmdbInfo = it }
-    if (tmdbInfo != null) {
-        val variantsList = tmdbInfo.variants
-        for (variant in variantsList) {
-            if (normalizeTitle(variant) == aliasKey) continue
-            val built = buildAnslayerBridgeForQuery(api, cid, csec, variant, aliasKey, variantsList, ::getTmdbSeasons)
-            if (built != null) {
-                val (bridge, _) = built
-                if (anslayerMatchScore(variant, bridge.primaryName) >= 0.85) {
-                    return built
-                } else {
-                    anslayerBridgeCache.remove(aliasKey)
-                }
+    val (aniInfo, tmdbInfo) = coroutineScope {
+        val aniDef = async { fetchAniListAnimeInfo(cleanedQuery, aliasKey) }
+        val tmdbDef = async { cachedTmdbInfo ?: fetchTmdbAnimeInfo(cleanedQuery, aliasKey) }
+        aniDef.await() to tmdbDef.await()
+    }
+    cachedTmdbInfo = tmdbInfo
+
+    val combinedVariants = ((aniInfo?.variants.orEmpty()) + (tmdbInfo?.variants.orEmpty())).distinct()
+    val triedNorms = mutableSetOf(aliasKey)
+    for (variant in combinedVariants) {
+        val normVar = normalizeTitle(variant)
+        if (!triedNorms.add(normVar)) continue
+        val built = buildAnslayerBridgeForQuery(api, cid, csec, variant, aliasKey, combinedVariants, ::getTmdbSeasons)
+        if (built != null) {
+            val (bridge, _) = built
+            if (anslayerMatchScore(variant, bridge.primaryName) >= 0.85) {
+                return built
+            } else {
+                anslayerBridgeCache.remove(aliasKey)
             }
         }
     }
@@ -610,9 +813,12 @@ suspend fun debugAnimeSlayerBridge(query: String, season: Int? = null, episode: 
     val tmdbVariants = anslayerTmdbCache[aliasKey]?.variants
         ?: resolved?.first?.variants
         ?: emptyList()
+    val anilistVariants = anslayerAniListCache[aliasKey]?.variants.orEmpty()
+    val anilistVariantsJson = anilistVariants.joinToString(",") { "\"${jsonEscape(it)}\"" }
+
     if (resolved == null) {
         val variantsJson = tmdbVariants.joinToString(",") { "\"${jsonEscape(it)}\"" }
-        return "{\"query\":\"${jsonEscape(cleaned)}\",\"variants\":[$variantsJson],\"primaryId\":null,\"ordered\":[],\"pickedName\":null,\"localEp\":null,\"mode\":\"none\"}"
+        return "{\"query\":\"${jsonEscape(cleaned)}\",\"variants\":[$variantsJson],\"anilistVariants\":[$anilistVariantsJson],\"primaryId\":null,\"ordered\":[],\"pickedName\":null,\"localEp\":null,\"mode\":\"none\"}"
     }
 
     val bridge = resolved.first
@@ -632,6 +838,7 @@ suspend fun debugAnimeSlayerBridge(query: String, season: Int? = null, episode: 
     return "{" +
         "\"query\":\"${jsonEscape(cleaned)}\"," +
         "\"variants\":[$variantsJson]," +
+        "\"anilistVariants\":[$anilistVariantsJson]," +
         "\"primaryId\":$primaryIdJson," +
         "\"ordered\":[$orderedJson]," +
         "\"pickedName\":$pickedNameJson," +
@@ -652,17 +859,63 @@ suspend fun resolveAnimeSlayer(
     val cleanedQuery = cleanAnslayerQuery(query)
     val aliasKey = normalizeTitle(cleanedQuery)
 
-    val (bridge, detailsMemo) = resolveAnslayerBridge(api, cid, csec, cleanedQuery, aliasKey) ?: return null
+    val (bridge, detailsMemoInitial) = resolveAnslayerBridge(api, cid, csec, cleanedQuery, aliasKey) ?: return null
+    var detailsMemo = detailsMemoInitial
     val ordered = bridge.orderedEntries
     if (ordered.isEmpty()) return null
 
     val reqSeason = (season ?: 1).coerceAtLeast(1)
     val reqEp = episode ?: 1
-    val pick = pickSeasonEntry(ordered, reqSeason, reqEp, seasonCounts)
-    val targetEntry = pick.entry ?: return null
-    val localEp = pick.localEp
+    var pick = pickSeasonEntry(ordered, reqSeason, reqEp, seasonCounts)
+    var targetEntry = pick.entry
+    var localEp = pick.localEp
 
-    val detailsBody = detailsMemo[targetEntry.id] ?: fetchAnslayerDetails(api, cid, csec, targetEntry.id)
+    if (targetEntry == null && reqSeason > 1) {
+        val seasonCacheKey = "$aliasKey|s=$reqSeason"
+        val now = System.currentTimeMillis()
+        val cachedSeasonBridge = anslayerBridgeCache[seasonCacheKey]?.takeIf {
+            now - it.ts < ANSLAYER_ALIAS_TTL_MS && it.orderedEntries.isNotEmpty()
+        }
+        if (cachedSeasonBridge != null) {
+            targetEntry = cachedSeasonBridge.orderedEntries.firstOrNull()
+            localEp = reqEp
+        } else {
+            val aniInfo = anslayerAniListCache[aliasKey] ?: fetchAniListAnimeInfo(cleanedQuery, aliasKey)
+            if (aniInfo != null) {
+                val chain = fetchAniListSequelChain(
+                    startId = aniInfo.id,
+                    firstSequelId = aniInfo.firstSequelId,
+                    firstSequelTitles = aniInfo.firstSequelTitles
+                )
+                val seasonTitles = chain.getOrNull(reqSeason - 2).orEmpty()
+                for (sTitle in seasonTitles) {
+                    val built = buildAnslayerBridgeForQuery(
+                        api = api,
+                        cid = cid,
+                        csec = csec,
+                        searchQuery = sTitle,
+                        cacheKey = seasonCacheKey,
+                        variants = seasonTitles,
+                        tmdbSeasonsProvider = { emptyList() }
+                    )
+                    if (built != null) {
+                        val (sBridge, sMemo) = built
+                        if (anslayerMatchScore(sTitle, sBridge.primaryName) >= 0.85) {
+                            targetEntry = sBridge.orderedEntries.firstOrNull()
+                            detailsMemo = sMemo
+                            localEp = reqEp
+                            break
+                        } else {
+                            anslayerBridgeCache.remove(seasonCacheKey)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val finalEntry = targetEntry ?: return null
+    val detailsBody = detailsMemo[finalEntry.id] ?: fetchAnslayerDetails(api, cid, csec, finalEntry.id)
     if (detailsBody.isBlank()) return null
 
     val episodes = parseAnslayerEpisodes(detailsBody)
