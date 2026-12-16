@@ -8,6 +8,7 @@ import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -23,14 +24,20 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 
 private const val DEFAULT_DYNAMIC_ROW_TITLE = ""
 private const val DEFAULT_DYNAMIC_ROW_IDS = ""
 private const val DYNAMIC_ROW_CACHE_TTL_MS = 3_600_000L
+private const val ANIME_RELATIONS_CACHE_TTL_MS = 21_600_000L
+private const val ANIME_RELATIONS_CACHE_MAX_SIZE = 500
 
 private var dynamicRowCacheKey: String? = null
 private var dynamicRowCacheJson: String? = null
 private var dynamicRowCacheTs: Long = 0L
+
+private val animeRelationsCache = ConcurrentHashMap<String, Pair<Long, String>>()
+private val animeRelationsInflight = ConcurrentHashMap<String, CompletableDeferred<String>>()
 
 private suspend fun respondWithResolveHeaders(call: ApplicationCall, outcome: ResolveOutcome) {
     call.response.header("X-Cache", outcome.cacheStatus)
@@ -179,8 +186,53 @@ fun Routing.registerApiRoutes() {
     get("/api/anime-relations") {
         val name = call.request.queryParameters["name"].orEmpty()
         if (name.isBlank()) { call.respondText("{\"items\":[]}", ContentType.Application.Json); return@get }
-        val json = runCatching { resolveAnimeRelationsJson(name) }.getOrDefault("{\"items\":[]}")
-        call.respondText(json, ContentType.Application.Json)
+
+        val refresh = call.request.queryParameters["refresh"]?.let { it == "1" || it.equals("true", true) } == true
+        val key = name.trim().lowercase()
+        val now = System.currentTimeMillis()
+
+        if (!refresh) {
+            val cached = animeRelationsCache[key]
+            if (cached != null && (now - cached.first) < ANIME_RELATIONS_CACHE_TTL_MS) {
+                call.response.header("X-Cache", "HIT")
+                call.respondText(cached.second, ContentType.Application.Json)
+                return@get
+            }
+        }
+
+        val newDeferred = CompletableDeferred<String>()
+        val existingInflight = animeRelationsInflight.putIfAbsent(key, newDeferred)
+        if (existingInflight != null) {
+            val coalescedJson = runCatching { existingInflight.await() }.getOrDefault("{\"items\":[]}")
+            call.response.header("X-Cache", "COALESCED")
+            call.respondText(coalescedJson, ContentType.Application.Json)
+            return@get
+        }
+
+        try {
+            val fetchedJson = runCatching { resolveAnimeRelationsJson(name) }.getOrNull()
+            val finalJson = fetchedJson?.takeIf { it.isNotBlank() } ?: "{\"items\":[]}"
+            if (fetchedJson != null && Regex(""""items"\s*:\s*\[\s*\{""").containsMatchIn(fetchedJson)) {
+                if (animeRelationsCache.size >= ANIME_RELATIONS_CACHE_MAX_SIZE) {
+                    val evictNow = System.currentTimeMillis()
+                    animeRelationsCache.entries.removeIf { (evictNow - it.value.first) >= ANIME_RELATIONS_CACHE_TTL_MS }
+                    if (animeRelationsCache.size >= ANIME_RELATIONS_CACHE_MAX_SIZE) {
+                        val toRemove = animeRelationsCache.size - ANIME_RELATIONS_CACHE_MAX_SIZE + 1
+                        animeRelationsCache.keys.take(toRemove).forEach { animeRelationsCache.remove(it) }
+                    }
+                }
+                animeRelationsCache[key] = System.currentTimeMillis() to finalJson
+            }
+            newDeferred.complete(finalJson)
+            call.response.header("X-Cache", "MISS")
+            call.respondText(finalJson, ContentType.Application.Json)
+        } catch (_: Throwable) {
+            if (!newDeferred.isCompleted) newDeferred.complete("{\"items\":[]}")
+            call.respondText("{\"items\":[]}", ContentType.Application.Json)
+        } finally {
+            if (!newDeferred.isCompleted) newDeferred.complete("{\"items\":[]}")
+            animeRelationsInflight.remove(key, newDeferred)
+        }
     }
 
     get("/api/home-dynamic") {
