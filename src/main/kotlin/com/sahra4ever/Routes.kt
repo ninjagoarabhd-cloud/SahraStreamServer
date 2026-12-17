@@ -9,13 +9,20 @@ import io.ktor.server.request.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.jsoup.Jsoup
@@ -23,14 +30,22 @@ import org.jsoup.nodes.Document
 import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.text.SimpleDateFormat
 import java.util.Base64
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val DEFAULT_DYNAMIC_ROW_TITLE = ""
 private const val DEFAULT_DYNAMIC_ROW_IDS = ""
 private const val DYNAMIC_ROW_CACHE_TTL_MS = 3_600_000L
 private const val ANIME_RELATIONS_CACHE_TTL_MS = 21_600_000L
 private const val ANIME_RELATIONS_CACHE_MAX_SIZE = 500
+private const val VERIFIED_HOME_INTERVAL_MS = 21_600_000L // 6 ساعات
+private const val VERIFIED_HOME_MAX_ITEMS = 20
+private const val VERIFIED_HOME_ITEM_DELAY_MS = 2_000L // راحة ثانيتين بين كل عمل
+private const val VERIFIED_HOME_INITIAL_DELAY_MS = 15_000L // بدء هادئ بعد تشغيل السيرفر
 
 private var dynamicRowCacheKey: String? = null
 private var dynamicRowCacheJson: String? = null
@@ -38,6 +53,117 @@ private var dynamicRowCacheTs: Long = 0L
 
 private val animeRelationsCache = ConcurrentHashMap<String, Pair<Long, String>>()
 private val animeRelationsInflight = ConcurrentHashMap<String, CompletableDeferred<String>>()
+
+private val verifiedHomeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+private val verifiedHomeStarted = AtomicBoolean(false)
+@Volatile private var verifiedHomeCacheJson: String = "{\"ready\":false,\"updatedAt\":0,\"items\":[]}"
+@Volatile private var verifiedHomeLastRunTs: Long = 0L
+
+private fun isFutureIsoDate(dateStr: String?): Boolean {
+    if (dateStr.isNullOrBlank()) return false
+    val trimmed = dateStr.trim().take(10)
+    if (!Regex("""^\d{4}-\d{2}-\d{2}$""").matches(trimmed)) return false
+    val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+    return trimmed > today
+}
+
+private suspend fun refreshVerifiedHomeOnce() {
+    val url = "https://api.themoviedb.org/3/trending/all/week?api_key=26097366152d7131fde0f53b80ee37de&language=en-US&page=1"
+    val resp = httpClient.get(url) { header("Accept", "application/json") }
+    if (resp.status.value != 200) return
+
+    val root = Json.parseToJsonElement(resp.bodyAsText()).jsonObject
+    val results = root["results"]?.jsonArray ?: return
+
+    data class VerifiedCandidate(
+        val id: Int,
+        val mediaType: String,
+        val title: String,
+        val posterPath: String,
+        val backdropPath: String,
+        val voteAverage: Double
+    )
+
+    val candidates = results.mapNotNull { elem ->
+        val obj = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+        val mediaType = obj["media_type"]?.jsonPrimitive?.contentOrNull?.trim()?.lowercase()
+        if (mediaType != "movie" && mediaType != "tv") return@mapNotNull null
+        val id = obj["id"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+        if (id <= 0) return@mapNotNull null
+        val posterPath = obj["poster_path"]?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() && it != "null" }
+            ?: return@mapNotNull null
+        val date = obj["release_date"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+            ?: obj["first_air_date"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+        if (isFutureIsoDate(date)) return@mapNotNull null
+        val itemTitle = obj["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+            ?: obj["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "null" }
+            ?: ""
+        if (itemTitle.isBlank()) return@mapNotNull null
+        val backdropPath = obj["backdrop_path"]?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() && it != "null" }
+            ?: ""
+        val voteAverage = obj["vote_average"]?.jsonPrimitive?.doubleOrNull ?: 0.0
+        VerifiedCandidate(id, mediaType, itemTitle, posterPath, backdropPath, voteAverage)
+    }.take(VERIFIED_HOME_MAX_ITEMS)
+
+    val verifiedItems = mutableListOf<String>()
+    for ((index, c) in candidates.withIndex()) {
+        if (index > 0) delay(VERIFIED_HOME_ITEM_DELAY_MS)
+        runCatching {
+            val cacheKey = "${c.title}|s=1|ep=1"
+            val seasonArg = if (c.mediaType == "tv") 1 else null
+            val epArg = if (c.mediaType == "tv") 1 else null
+            val outcome = singleFlightResolve(
+                key = cacheKey,
+                statSource = "arabseed",
+                refresh = false,
+                failureJson = "{\"success\":false}"
+            ) {
+                val arabJson = runCatching {
+                    semaphoreFor("arabseed").withPermit {
+                        resolveArabSeedWatch(c.title, seasonArg, epArg)
+                    }
+                }.getOrNull()
+
+                if (arabJson != null) {
+                    arabJson to "play"
+                } else {
+                    val topRes = runCatching {
+                        semaphoreFor("topcinema").withPermit {
+                            resolveTopCinema(c.title, seasonArg, epArg)
+                        }
+                    }.getOrNull()
+                    if (topRes == null) null else {
+                        val kind = topRes["kind"] ?: "m3u8"
+                        "{\"success\":true,\"source\":\"topcinema\",\"kind\":\"$kind\",\"m3u8\":\"${jsonEscape(topRes["url"]!!)}\",\"referer\":\"${jsonEscape(topRes["referer"]!!)}\",\"altServers\":[]}" to kind
+                    }
+                }
+            }
+            if (outcome.json.contains("\"success\":true")) {
+                verifiedItems.add(
+                    "{\"id\":${c.id},\"mediaType\":\"${jsonEscape(c.mediaType)}\",\"title\":\"${jsonEscape(c.title)}\",\"posterPath\":\"${jsonEscape(c.posterPath)}\",\"backdropPath\":\"${jsonEscape(c.backdropPath)}\",\"voteAverage\":${c.voteAverage}}"
+                )
+            }
+        }
+    }
+
+    val nowTs = System.currentTimeMillis()
+    verifiedHomeCacheJson = "{\"ready\":true,\"updatedAt\":$nowTs,\"items\":[${verifiedItems.joinToString(",")}]}"
+    verifiedHomeLastRunTs = nowTs
+    println("[VERIFIED_HOME] checked=${candidates.size} verified=${verifiedItems.size}")
+}
+
+private fun ensureVerifiedHomeStarted() {
+    if (!verifiedHomeStarted.compareAndSet(false, true)) return
+    verifiedHomeScope.launch {
+        delay(VERIFIED_HOME_INITIAL_DELAY_MS)
+        while (true) {
+            runCatching { refreshVerifiedHomeOnce() }
+            delay(VERIFIED_HOME_INTERVAL_MS)
+        }
+    }
+}
 
 private suspend fun respondWithResolveHeaders(call: ApplicationCall, outcome: ResolveOutcome) {
     call.response.header("X-Cache", outcome.cacheStatus)
@@ -180,8 +306,16 @@ private suspend fun resolveArabSeedWatch(
 }
 
 fun Routing.registerApiRoutes() {
+    ensureVerifiedHomeStarted()
     registerTitleMatchRoute()
     get("/") { call.respondText("Sahra4Ever Server Running 🚀\nCurrent base: $BASE") }
+
+    get("/api/home-verified") {
+        ensureVerifiedHomeStarted()
+        val status = if (verifiedHomeLastRunTs > 0L) "HIT" else "WARMING"
+        call.response.header("X-Cache", status)
+        call.respondText(verifiedHomeCacheJson, ContentType.Application.Json)
+    }
 
     get("/api/anime-relations") {
         val name = call.request.queryParameters["name"].orEmpty()
