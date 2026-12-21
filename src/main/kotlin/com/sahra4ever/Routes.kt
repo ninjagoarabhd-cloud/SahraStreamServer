@@ -181,7 +181,7 @@ private suspend fun resolveArabSeedWatch(
 ): String? {
     onStage("search")
     val base = resolveFinalBase()
-    val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
+    val searchHtml = arabSeedGet("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
     val allCands = Jsoup.parse(searchHtml, base).select("a[href]").mapNotNull { a ->
         val href = a.absUrl("href"); val txt = a.text()
         if (!(href.startsWith(base) && href.removePrefix(base).trim('/').isNotEmpty() &&
@@ -211,7 +211,7 @@ private suspend fun resolveArabSeedWatch(
     if (current != null && ep != null) {
         runCatching {
             onStage("series")
-            val epHtml = fetchHtml(current, "$base/")
+            val epHtml = arabSeedGet(current, "$base/")
             val sDoc = Jsoup.parse(epHtml, current)
             val seasonEls = sDoc.select("li.season-item[data-season]")
             var foundByAjax = false
@@ -232,13 +232,7 @@ private suspend fun resolveArabSeedWatch(
                     onStage("ajax")
                     suspend fun fetchAjaxPage(page: Int): Pair<Boolean, String?> {
                         val ajaxBody = runCatching {
-                            scrapeClient.post("$base/wp-admin/admin-ajax.php") {
-                                header("Referer", current)
-                                header("X-Requested-With", "XMLHttpRequest")
-                                header("Content-Type", "application/x-www-form-urlencoded")
-                                header("User-Agent", UA)
-                                setBody("action=$ajaxAction&season=$seasonId&page=$page")
-                            }.bodyAsText()
+                            arabSeedPost("$base/wp-admin/admin-ajax.php", "action=$ajaxAction&season=$seasonId&page=$page", current)
                         }.getOrNull().orEmpty()
                         if (ajaxBody.isBlank() || ajaxBody == "0" || ajaxBody == "-1") return false to null
                         val epAnchors = Jsoup.parse(ajaxBody, base).select("a[href]")
@@ -290,13 +284,13 @@ private suspend fun resolveArabSeedWatch(
     val guess = finalUrl.trimEnd('/') + "/watch"
     var watchUrl = guess
     var watchDoc: Document? = try {
-        val d = Jsoup.parse(fetchHtml(guess, finalUrl), guess)
+        val d = Jsoup.parse(arabSeedGet(guess, finalUrl), guess)
         if (d.selectFirst("iframe#videoIframe") != null) d else null
     } catch (_: Exception) { null }
     if (watchDoc == null) {
-        val movieHtml = fetchHtml(finalUrl, "$base/")
+        val movieHtml = arabSeedGet(finalUrl, "$base/")
         watchUrl = Jsoup.parse(movieHtml, finalUrl).selectFirst("a.watch__btn")?.absUrl("href") ?: guess
-        watchDoc = Jsoup.parse(fetchHtml(watchUrl, finalUrl), watchUrl)
+        watchDoc = Jsoup.parse(arabSeedGet(watchUrl, finalUrl), watchUrl)
     }
     val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src") ?: return null
     onStage("play")
@@ -1127,12 +1121,8 @@ fun Routing.registerApiRoutes() {
         try {
             val base = resolveFinalBase()
             val searchUrl = "$base/?s=" + name.trim().replace(" ", "+")
-            val resp = scrapeClient.get(searchUrl) {
-                header("User-Agent", UA)
-                header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-                header("Referer", "$base/")
-            }
-            val html = resp.bodyAsText()
+            val (status, finalAndHtml) = arabSeedFetch(searchUrl, "$base/")
+            val html = finalAndHtml.second
             val doc = Jsoup.parse(html, base)
             val allLinks = doc.select("a[href]").take(50).map { a ->
                 val href = a.absUrl("href"); val txt = a.text().take(80); "$href | $txt"
@@ -1140,7 +1130,7 @@ fun Routing.registerApiRoutes() {
             val containsQuery = html.lowercase().contains(name.lowercase())
             val movieUrl = findMovieLink(doc, name, base)
             val json = "{" +
-                "\"status\":${resp.status.value}," +
+                "\"status\":$status," +
                 "\"finalBase\":\"${jsonEscape(base)}\"," +
                 "\"searchUrl\":\"${jsonEscape(searchUrl)}\"," +
                 "\"htmlLen\":${html.length}," +
@@ -1222,13 +1212,13 @@ fun Routing.registerApiRoutes() {
         val name = call.request.queryParameters["name"] ?: "Inception"
         try {
             val base = resolveFinalBase()
-            val searchHtml = fetchHtml("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
+            val searchHtml = arabSeedGet("$base/?s=" + name.trim().replace(" ", "+"), "$base/")
             val movieUrl = findMovieLink(Jsoup.parse(searchHtml, base), name, base)
             if (movieUrl == null) { call.respondText("{\"step\":\"search\",\"error\":\"NO_MOVIE_LINK\",\"base\":\"$base\"}", ContentType.Application.Json); return@get }
-            val movieHtml = fetchHtml(movieUrl, "$base/")
+            val movieHtml = arabSeedGet(movieUrl, "$base/")
             val watchUrl = Jsoup.parse(movieHtml, movieUrl).selectFirst("a.watch__btn")?.absUrl("href")
                 ?: (movieUrl.trimEnd('/') + "/watch")
-            val watchHtml = fetchHtml(watchUrl, movieUrl)
+            val watchHtml = arabSeedGet(watchUrl, movieUrl)
             val watchDoc = Jsoup.parse(watchHtml, watchUrl)
             val playUrl = watchDoc.selectFirst("iframe#videoIframe")?.absUrl("src")
             if (playUrl == null) { call.respondText("{\"step\":\"watch\",\"error\":\"NO_IFRAME\"}", ContentType.Application.Json); return@get }
