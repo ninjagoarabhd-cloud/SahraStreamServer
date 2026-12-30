@@ -6,12 +6,30 @@ import io.ktor.http.ContentType
 import io.ktor.server.application.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.min
 
-private const val TMDB_API_KEY = "26097366152d7131fde0f53b80ee37de"
+private val TMDB_API_KEY: String = System.getenv("TMDB_API_KEY")
+    ?.trim()
+    ?.takeIf { it.isNotBlank() }
+    ?: "26097366152d7131fde0f53b80ee37de"
+
 private const val MATCH_TTL_MS = 24L * 60 * 60 * 1000L
+private const val MAX_MATCH_CACHE_SIZE = 2_000
+private const val MATCH_WAIT_TIMEOUT_MS = 12_000L
+
+private val REGEX_PARENS = Regex("""\([^)]*\)|\[[^\]]*]""")
+private val REGEX_DIACRITICS = Regex("""[\u064B-\u065F\u0670\u06D6-\u06ED]""")
+private val REGEX_SPACES = Regex("""\s+""")
+private val REGEX_PREFIX = Regex("""^(?:مسلسل|انمي|فيلم)\s+""")
+private val REGEX_SUFFIX = Regex("""\s+(?:الموسم\s+\S+|الحلقه\s+\d+|مترجمه?|مدبلجه?|اون لاين|hd)\b.*$""")
+private val REGEX_ID = Regex(""""id"\s*:\s*(\d+)""")
+private val jsonFieldRegexCache = ConcurrentHashMap<String, Regex>()
 
 data class TitleMatchInfo(
     val tmdbId: Int?,
@@ -26,6 +44,29 @@ private data class TmdbCandidate(
 )
 
 private val matchCache = ConcurrentHashMap<String, Pair<TitleMatchInfo, Long>>()
+private val matchInflight = ConcurrentHashMap<String, CompletableDeferred<TitleMatchInfo>>()
+
+fun sweepMatchCache(now: Long): Int {
+    var removed = 0
+    val it = matchCache.entries.iterator()
+    while (it.hasNext()) {
+        if (now - it.next().value.second >= MATCH_TTL_MS) {
+            it.remove()
+            removed++
+        }
+    }
+    val excess = matchCache.size - MAX_MATCH_CACHE_SIZE
+    if (excess > 0) {
+        val oldestKeys = matchCache.entries
+            .sortedBy { it.value.second }
+            .take(excess)
+            .map { it.key }
+        for (k in oldestKeys) {
+            if (matchCache.remove(k) != null) removed++
+        }
+    }
+    return removed
+}
 
 private val MANUAL_OVERRIDES: Map<String, Pair<Int, List<String>>> = mapOf(
     "هجوم العمالقه" to (1429 to listOf("هجوم العمالقة", "Attack on Titan")),
@@ -38,8 +79,8 @@ private val MANUAL_OVERRIDES: Map<String, Pair<Int, List<String>>> = mapOf(
 )
 
 fun normalizeTitle(s: String): String {
-    val noParens = s.replace(Regex("""\([^)]*\)|\[[^\]]*]"""), " ")
-    val noDiacritics = noParens.replace(Regex("""[\u064B-\u065F\u0670\u06D6-\u06ED]"""), "")
+    val noParens = s.replace(REGEX_PARENS, " ")
+    val noDiacritics = noParens.replace(REGEX_DIACRITICS, "")
     val unified = noDiacritics
         .replace('أ', 'ا')
         .replace('إ', 'ا')
@@ -49,15 +90,15 @@ fun normalizeTitle(s: String): String {
         .replace('ة', 'ه')
     return unified
         .lowercase()
-        .replace(Regex("""\s+"""), " ")
+        .replace(REGEX_SPACES, " ")
         .trim()
 }
 
 private fun cleanSearchQuery(raw: String): String {
     val norm = normalizeTitle(raw)
     val stripped = norm
-        .replace(Regex("""^(?:مسلسل|انمي|فيلم)\s+"""), "")
-        .replace(Regex("""\s+(?:الموسم\s+\S+|الحلقه\s+\d+|مترجمه?|مدبلجه?|اون لاين|hd)\b.*$"""), "")
+        .replace(REGEX_PREFIX, "")
+        .replace(REGEX_SUFFIX, "")
         .trim()
     return stripped.ifBlank { norm }
 }
@@ -152,12 +193,16 @@ private fun extractResultsJsonObjects(body: String): List<String> {
     return objects
 }
 
-private fun jsonStringField(obj: String, key: String): String? =
-    Regex(""""$key"\s*:\s*"((?:\\.|[^"\\])*)"""").find(obj)?.groupValues?.get(1)
+private fun jsonStringField(obj: String, key: String): String? {
+    val regex = jsonFieldRegexCache.computeIfAbsent(key) {
+        Regex(""""$it"\s*:\s*"((?:\\.|[^"\\])*)"""")
+    }
+    return regex.find(obj)?.groupValues?.get(1)
         ?.replace("\\\"", "\"")
         ?.replace("\\/", "/")
         ?.trim()
         ?.ifBlank { null }
+}
 
 private suspend fun searchTmdbCandidates(query: String, language: String): List<TmdbCandidate> {
     val url = "https://api.themoviedb.org/3/search/multi?api_key=$TMDB_API_KEY&query=${urlEncode(query)}&language=$language"
@@ -172,7 +217,7 @@ private suspend fun searchTmdbCandidates(query: String, language: String): List<
     return extractResultsJsonObjects(body).mapNotNull { obj ->
         val mediaType = jsonStringField(obj, "media_type") ?: return@mapNotNull null
         if (mediaType == "person") return@mapNotNull null
-        val id = Regex(""""id"\s*:\s*(\d+)""").find(obj)?.groupValues?.get(1)?.toIntOrNull()
+        val id = REGEX_ID.find(obj)?.groupValues?.get(1)?.toIntOrNull()
             ?: return@mapNotNull null
         val titles = listOfNotNull(
             jsonStringField(obj, "title"),
@@ -220,41 +265,63 @@ suspend fun matchSourceTitleDetailed(sourceTitle: String, sourceCategory: String
         return info
     }
 
-    val arCandidates = searchTmdbCandidates(cleaned, "ar-SA")
-    val enCandidates = searchTmdbCandidates(cleaned, "en-US")
+    val myDeferred = CompletableDeferred<TitleMatchInfo>()
+    val existing = matchInflight.putIfAbsent(cacheKey, myDeferred)
+    if (existing != null) {
+        return withTimeoutOrNull(MATCH_WAIT_TIMEOUT_MS) { existing.await() }
+            ?: TitleMatchInfo(null, 0.0, emptyList())
+    }
 
-    val merged = linkedMapOf<Int, TmdbCandidate>()
-    for (c in arCandidates + enCandidates) {
-        val prev = merged[c.id]
-        if (prev == null) {
-            merged[c.id] = c
+    try {
+        val (arCandidates, enCandidates) = coroutineScope {
+            val arDef = async { searchTmdbCandidates(cleaned, "ar-SA") }
+            val enDef = async { searchTmdbCandidates(cleaned, "en-US") }
+            arDef.await() to enDef.await()
+        }
+
+        val merged = linkedMapOf<Int, TmdbCandidate>()
+        for (c in arCandidates + enCandidates) {
+            val prev = merged[c.id]
+            if (prev == null) {
+                merged[c.id] = c
+            } else {
+                merged[c.id] = prev.copy(titles = (prev.titles + c.titles).distinct())
+            }
+        }
+
+        var bestCandidate: TmdbCandidate? = null
+        var bestScore = 0.0
+        for (cand in merged.values) {
+            val score = scoreCandidate(cleaned, cand)
+            if (score > bestScore || (score == bestScore && score > 0.0 && cand.mediaType == "tv" && bestCandidate?.mediaType != "tv")) {
+                bestScore = score
+                bestCandidate = cand
+            }
+        }
+
+        val result = if (bestCandidate != null && bestScore >= 0.85) {
+            TitleMatchInfo(
+                tmdbId = bestCandidate.id,
+                confidence = bestScore,
+                titles = bestCandidate.titles
+            )
         } else {
-            merged[c.id] = prev.copy(titles = (prev.titles + c.titles).distinct())
+            TitleMatchInfo(tmdbId = null, confidence = 0.0, titles = emptyList())
         }
-    }
 
-    var bestCandidate: TmdbCandidate? = null
-    var bestScore = 0.0
-    for (cand in merged.values) {
-        val score = scoreCandidate(cleaned, cand)
-        if (score > bestScore || (score == bestScore && score > 0.0 && cand.mediaType == "tv" && bestCandidate?.mediaType != "tv")) {
-            bestScore = score
-            bestCandidate = cand
+        if (matchCache.size >= MAX_MATCH_CACHE_SIZE) {
+            sweepMatchCache(System.currentTimeMillis())
         }
+        matchCache[cacheKey] = result to System.currentTimeMillis()
+        myDeferred.complete(result)
+        return result
+    } catch (e: Throwable) {
+        val empty = TitleMatchInfo(null, 0.0, emptyList())
+        myDeferred.complete(empty)
+        return empty
+    } finally {
+        matchInflight.remove(cacheKey, myDeferred)
     }
-
-    val result = if (bestCandidate != null && bestScore >= 0.85) {
-        TitleMatchInfo(
-            tmdbId = bestCandidate.id,
-            confidence = bestScore,
-            titles = bestCandidate.titles
-        )
-    } else {
-        TitleMatchInfo(tmdbId = null, confidence = 0.0, titles = emptyList())
-    }
-
-    matchCache[cacheKey] = result to now
-    return result
 }
 
 suspend fun matchSourceTitleToTmdb(sourceTitle: String, sourceCategory: String): Int? =
@@ -271,6 +338,7 @@ fun Routing.registerTitleMatchRoute() {
         val info = matchSourceTitleDetailed(title, category)
         val tmdbJson = info.tmdbId?.toString() ?: "null"
         val titlesJson = info.titles.joinToString(",") { "\"${jsonEscape(it)}\"" }
+        call.response.header("Cache-Control", "public, max-age=3600")
         call.respondText(
             "{\"tmdbId\":$tmdbJson,\"confidence\":${info.confidence},\"titles\":[$titlesJson]}",
             ContentType.Application.Json
