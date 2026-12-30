@@ -7,6 +7,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -16,7 +17,13 @@ val negativeCache = ConcurrentHashMap<String, Long>()
 val inflight = ConcurrentHashMap<String, CompletableDeferred<ResolveOutcome>>()
 
 private const val NEGATIVE_TTL_MS = 45_000L
-private const val SWEEP_INTERVAL_MS = 10L * 60L * 1000L
+private const val SWEEP_INTERVAL_MS = 5L * 60L * 1000L
+private const val MAX_WATCH_CACHE_SIZE = 2_000
+private const val MAX_NEGATIVE_CACHE_SIZE = 2_000
+private const val COALESCE_WAIT_TIMEOUT_MS = 25_000L
+private const val REFRESH_COOLDOWN_MS = 30_000L
+
+private val lastRefreshTs = ConcurrentHashMap<String, Long>()
 
 val staleFallbacks = AtomicLong(0)
 val removedTotal = AtomicLong(0)
@@ -35,6 +42,24 @@ data class ResolveOutcome(
 private fun ttlForKind(kind: String): Long =
     if (kind == "play") 6L * 3_600_000L else 600_000L
 
+private fun <K, V> trimMapToLimit(
+    map: ConcurrentHashMap<K, V>,
+    maxSize: Int,
+    timestampOf: (V) -> Long
+): Int {
+    val excess = map.size - maxSize
+    if (excess <= 0) return 0
+    val keysToRemove = map.entries
+        .sortedBy { timestampOf(it.value) }
+        .take(excess)
+        .map { it.key }
+    var removed = 0
+    for (k in keysToRemove) {
+        if (map.remove(k) != null) removed++
+    }
+    return removed
+}
+
 fun sweepExpiredCaches(): Int {
     val now = System.currentTimeMillis()
     var removed = 0
@@ -47,6 +72,7 @@ fun sweepExpiredCaches(): Int {
             removed++
         }
     }
+    removed += trimMapToLimit(watchCache, MAX_WATCH_CACHE_SIZE) { it.second }
 
     val negIt = negativeCache.entries.iterator()
     while (negIt.hasNext()) {
@@ -56,8 +82,18 @@ fun sweepExpiredCaches(): Int {
             removed++
         }
     }
+    removed += trimMapToLimit(negativeCache, MAX_NEGATIVE_CACHE_SIZE) { it }
+
+    val refIt = lastRefreshTs.entries.iterator()
+    while (refIt.hasNext()) {
+        if (now - refIt.next().value >= REFRESH_COOLDOWN_MS) {
+            refIt.remove()
+            removed++
+        }
+    }
 
     removed += sweepAnslayerCaches(now)
+    removed += sweepMatchCache(now)
     lastSweepTs = now
     if (removed > 0) removedTotal.addAndGet(removed.toLong())
     return removed
@@ -74,15 +110,15 @@ fun ensureCacheSweeperStarted() {
     }
 }
 
-private val sourceSemaphores = mapOf(
-    "arabseed" to Semaphore(6),
-    "topcinema" to Semaphore(6),
-    "qisat" to Semaphore(6),
-    "anslayer" to Semaphore(6)
-)
+private val sourceSemaphores = ConcurrentHashMap<String, Semaphore>().apply {
+    put("arabseed", Semaphore(6))
+    put("topcinema", Semaphore(6))
+    put("qisat", Semaphore(6))
+    put("anslayer", Semaphore(6))
+}
 
 fun semaphoreFor(source: String): Semaphore =
-    sourceSemaphores[source] ?: Semaphore(6)
+    sourceSemaphores.computeIfAbsent(source) { Semaphore(6) }
 
 class SourceStats {
     val hits = AtomicLong(0)
@@ -109,7 +145,19 @@ suspend fun singleFlightResolve(
     ensureCacheSweeperStarted()
     val now = System.currentTimeMillis()
 
-    if (!refresh) {
+    val allowRefresh = if (refresh) {
+        val last = lastRefreshTs[key] ?: 0L
+        if (now - last >= REFRESH_COOLDOWN_MS) {
+            lastRefreshTs[key] = now
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+
+    if (!allowRefresh) {
         watchCache[key]?.let { (json, ts, kind) ->
             if (now - ts < ttlForKind(kind)) {
                 statsMap[statSource]?.hits?.incrementAndGet()
@@ -132,13 +180,18 @@ suspend fun singleFlightResolve(
                 )
             }
         }
-        val myDeferred = CompletableDeferred<ResolveOutcome>()
-        val existing = inflight.putIfAbsent(key, myDeferred)
-        if (existing != null) {
-            statsMap[statSource]?.inflightWaits?.incrementAndGet()
-            val waitStart = System.currentTimeMillis()
-            val awaited = existing.await()
-            val waitMs = System.currentTimeMillis() - waitStart
+    } else {
+        statsMap[statSource]?.refreshes?.incrementAndGet()
+    }
+
+    val myDeferred = CompletableDeferred<ResolveOutcome>()
+    val existing = inflight.putIfAbsent(key, myDeferred)
+    if (existing != null) {
+        statsMap[statSource]?.inflightWaits?.incrementAndGet()
+        val waitStart = System.currentTimeMillis()
+        val awaited = withTimeoutOrNull(COALESCE_WAIT_TIMEOUT_MS) { existing.await() }
+        val waitMs = System.currentTimeMillis() - waitStart
+        if (awaited != null) {
             return ResolveOutcome(
                 json = awaited.json,
                 cacheStatus = "COALESCED",
@@ -146,34 +199,33 @@ suspend fun singleFlightResolve(
                 upstreamMs = waitMs
             )
         }
+        val stale = watchCache[key]
+        if (stale != null) {
+            staleFallbacks.incrementAndGet()
+            val ageSec = ((System.currentTimeMillis() - stale.second) / 1000L).coerceAtLeast(0L)
+            return ResolveOutcome(stale.first, "STALE_FALLBACK", ageSec, waitMs)
+        }
+        return ResolveOutcome(failureJson, "TIMEOUT", 0L, waitMs)
+    }
+
+    if (!allowRefresh) {
         statsMap[statSource]?.misses?.incrementAndGet()
-        val startMs = System.currentTimeMillis()
-        try {
-            val res = block()
-            val elapsedMs = System.currentTimeMillis() - startMs
-            if (res != null) {
-                val (json, kind) = res
-                watchCache[key] = Triple(json, System.currentTimeMillis(), kind)
-                negativeCache.remove(key)
-                val outcome = ResolveOutcome(json, "MISS", 0L, elapsedMs)
-                myDeferred.complete(outcome)
-                return outcome
-            } else {
-                val stale = watchCache[key]
-                if (stale != null) {
-                    staleFallbacks.incrementAndGet()
-                    val ageSec = ((System.currentTimeMillis() - stale.second) / 1000L).coerceAtLeast(0L)
-                    val outcome = ResolveOutcome(stale.first, "STALE_FALLBACK", ageSec, elapsedMs)
-                    myDeferred.complete(outcome)
-                    return outcome
-                }
-                negativeCache[key] = System.currentTimeMillis()
-                val outcome = ResolveOutcome(failureJson, "MISS", 0L, elapsedMs)
-                myDeferred.complete(outcome)
-                return outcome
+    }
+    val startMs = System.currentTimeMillis()
+    try {
+        val res = block()
+        val elapsedMs = System.currentTimeMillis() - startMs
+        if (res != null) {
+            val (json, kind) = res
+            if (watchCache.size >= MAX_WATCH_CACHE_SIZE) {
+                trimMapToLimit(watchCache, MAX_WATCH_CACHE_SIZE - 1) { it.second }
             }
-        } catch (e: Throwable) {
-            val elapsedMs = System.currentTimeMillis() - startMs
+            watchCache[key] = Triple(json, System.currentTimeMillis(), kind)
+            negativeCache.remove(key)
+            val outcome = ResolveOutcome(json, "MISS", 0L, elapsedMs)
+            myDeferred.complete(outcome)
+            return outcome
+        } else {
             val stale = watchCache[key]
             if (stale != null) {
                 staleFallbacks.incrementAndGet()
@@ -182,36 +234,27 @@ suspend fun singleFlightResolve(
                 myDeferred.complete(outcome)
                 return outcome
             }
-            myDeferred.completeExceptionally(e)
-            throw e
-        } finally {
-            inflight.remove(key, myDeferred)
-        }
-    } else {
-        statsMap[statSource]?.refreshes?.incrementAndGet()
-        val myDeferred = CompletableDeferred<ResolveOutcome>()
-        inflight[key] = myDeferred
-        val startMs = System.currentTimeMillis()
-        try {
-            val res = block()
-            val elapsedMs = System.currentTimeMillis() - startMs
-            if (res != null) {
-                val (json, kind) = res
-                watchCache[key] = Triple(json, System.currentTimeMillis(), kind)
-                negativeCache.remove(key)
-                val outcome = ResolveOutcome(json, "MISS", 0L, elapsedMs)
-                myDeferred.complete(outcome)
-                return outcome
-            } else {
-                val outcome = ResolveOutcome(failureJson, "MISS", 0L, elapsedMs)
-                myDeferred.complete(outcome)
-                return outcome
+            if (negativeCache.size >= MAX_NEGATIVE_CACHE_SIZE) {
+                trimMapToLimit(negativeCache, MAX_NEGATIVE_CACHE_SIZE - 1) { it }
             }
-        } catch (e: Throwable) {
-            myDeferred.completeExceptionally(e)
-            throw e
-        } finally {
-            inflight.remove(key, myDeferred)
+            negativeCache[key] = System.currentTimeMillis()
+            val outcome = ResolveOutcome(failureJson, "MISS", 0L, elapsedMs)
+            myDeferred.complete(outcome)
+            return outcome
         }
+    } catch (e: Throwable) {
+        val elapsedMs = System.currentTimeMillis() - startMs
+        val stale = watchCache[key]
+        if (stale != null) {
+            staleFallbacks.incrementAndGet()
+            val ageSec = ((System.currentTimeMillis() - stale.second) / 1000L).coerceAtLeast(0L)
+            val outcome = ResolveOutcome(stale.first, "STALE_FALLBACK", ageSec, elapsedMs)
+            myDeferred.complete(outcome)
+            return outcome
+        }
+        myDeferred.completeExceptionally(e)
+        throw e
+    } finally {
+        inflight.remove(key, myDeferred)
     }
 }
