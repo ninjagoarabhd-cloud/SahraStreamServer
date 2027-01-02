@@ -4,6 +4,7 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.bodyAsText
 import io.ktor.client.statement.request
 import io.ktor.http.ContentType
+import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.*
 import io.ktor.server.request.*
 import io.ktor.server.response.*
@@ -18,6 +19,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
@@ -46,6 +50,48 @@ private const val VERIFIED_HOME_INTERVAL_MS = 21_600_000L // 6 ساعات
 private const val VERIFIED_HOME_MAX_ITEMS = 20
 private const val VERIFIED_HOME_ITEM_DELAY_MS = 2_000L // راحة ثانيتين بين كل عمل
 private const val VERIFIED_HOME_INITIAL_DELAY_MS = 15_000L // بدء هادئ بعد تشغيل السيرفر
+
+@Serializable
+data class QualityItem(
+    val label: String,
+    val url: String,
+    val headers: Map<String, String>
+)
+
+@Serializable
+data class V2Response(
+    val qualities: List<QualityItem>,
+    val playUrl: String? = null,
+    val embedUrl: String? = null,
+    val headers: Map<String, String>? = null
+)
+
+@Serializable
+private data class V2WorkerProvider(
+    val id: String,
+    val label: String,
+    val url: String,
+    val enabled: Boolean,
+    @SerialName("check_on_device") val checkOnDevice: Boolean
+)
+
+private val v2Json = Json { encodeDefaults = false }
+
+private const val V2_TOPCINEMA_SOURCE = "topcinema"
+private const val V2_DEFAULT_TMDB_API_KEY = "26097366152d7131fde0f53b80ee37de"
+
+private fun v2TmdbApiKey(): String =
+    System.getenv("TMDB_API_KEY")?.trim()?.takeIf { it.isNotBlank() } ?: V2_DEFAULT_TMDB_API_KEY
+
+private val v2WorkerProviders = listOf(
+    V2WorkerProvider(
+        id = "topcinema",
+        label = "توب سينما",
+        url = "https://sahrastreamserver.onrender.com/api/v2/resolve?source=topcinema",
+        enabled = true,
+        checkOnDevice = true
+    )
+)
 
 private var dynamicRowCacheKey: String? = null
 private var dynamicRowCacheJson: String? = null
@@ -299,10 +345,208 @@ private suspend fun resolveArabSeedWatch(
         altServers.joinToString(",") { "\"" + jsonEscape(it) + "\"" } + "]}"
 }
 
+private suspend fun fetchV2TmdbTitles(id: Int, type: String): List<String> {
+    val keys = if (type == "tv") listOf("name", "original_name") else listOf("title", "original_title")
+    val url = "https://api.themoviedb.org/3/$type/$id?api_key=${v2TmdbApiKey()}&language=ar"
+    val body = runCatching {
+        val resp = httpClient.get(url) { header("Accept", "application/json") }
+        if (resp.status.value != 200) "" else resp.bodyAsText()
+    }.getOrDefault("")
+    if (body.isBlank()) return emptyList()
+    val obj = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
+    return keys.mapNotNull { key ->
+        obj[key]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() && it != "null" }
+    }.distinct()
+}
+
+private fun v2QualityLabel(resolved: Map<String, String>, url: String): String {
+    resolved["label"]?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+    resolved["quality"]?.trim()?.takeIf { it.isNotBlank() }?.let { return it }
+    val lowerUrl = url.lowercase()
+    Regex("""(?:^|[^0-9])(2160p|1440p|1080p|720p|480p|360p)(?:[^0-9]|$)""")
+        .find(lowerUrl)?.groupValues?.getOrNull(1)?.let { return it }
+    val host = runCatching { URI(url).host }.getOrNull()?.removePrefix("www.")?.trim()
+    if (!host.isNullOrBlank()) return host
+    return resolved["kind"]?.trim()?.takeIf { it.isNotBlank() } ?: "Auto"
+}
+
+private fun v2QualityRank(label: String): Int {
+    val l = label.lowercase()
+    return when {
+        l.contains("2160") || l.contains("4k") -> 2160
+        l.contains("1440") -> 1440
+        l.contains("1080") || l.contains("fullhd") || l.contains("full hd") -> 1080
+        Regex("""(?:^|[^0-9])720p?(?:[^0-9]|$)""").containsMatchIn(l) -> 720
+        Regex("""(?:^|[^0-9])480p?(?:[^0-9]|$)""").containsMatchIn(l) -> 480
+        Regex("""(?:^|[^0-9])360p?(?:[^0-9]|$)""").containsMatchIn(l) -> 360
+        else -> 0
+    }
+}
+
+private fun sortV2Qualities(items: List<QualityItem>): List<QualityItem> =
+    items.sortedWith(
+        compareByDescending<QualityItem> { v2QualityRank(it.label) }
+            .thenBy { it.label.lowercase() }
+    )
+
+private suspend fun resolveV2TopCinema(
+    id: Int,
+    type: String,
+    season: Int?,
+    episode: Int?
+): V2Response {
+    val titles = fetchV2TmdbTitles(id, type)
+    for (title in titles) {
+        val resolved = semaphoreFor(V2_TOPCINEMA_SOURCE).withPermit {
+            resolveTopCinema(title, season, episode)
+        } ?: continue
+
+        val rootHeaders = LinkedHashMap<String, String>()
+        val cookie = resolved["cookies"]?.trim().orEmpty()
+            .ifBlank { resolved["cookie"]?.trim().orEmpty() }
+        if (cookie.isNotBlank()) rootHeaders["Cookie"] = cookie
+        val rootHeadersOrNull = rootHeaders.takeIf { it.isNotEmpty() }
+
+        val url = resolved["url"].orEmpty().trim()
+        if (url.isBlank()) {
+            val playUrl = resolved["playUrl"]?.trim()?.takeIf { it.isNotBlank() }
+            val embedUrl = resolved["embedUrl"]?.trim()?.takeIf { it.isNotBlank() }
+            if (playUrl != null || embedUrl != null) {
+                return V2Response(
+                    qualities = emptyList(),
+                    playUrl = playUrl,
+                    embedUrl = embedUrl,
+                    headers = rootHeadersOrNull
+                )
+            }
+            continue
+        }
+
+        val referer = resolved["referer"].orEmpty().trim()
+        val itemHeaders = LinkedHashMap<String, String>()
+        if (referer.isNotBlank()) itemHeaders["Referer"] = referer
+        val item = QualityItem(
+            label = v2QualityLabel(resolved, url),
+            url = url,
+            headers = itemHeaders
+        )
+        return V2Response(
+            qualities = sortV2Qualities(listOf(item)),
+            headers = rootHeadersOrNull
+        )
+    }
+    return V2Response(qualities = emptyList())
+}
+
 fun Routing.registerApiRoutes() {
     ensureVerifiedHomeStarted()
     registerTitleMatchRoute()
     get("/") { call.respondText("Sahra4Ever Server Running 🚀\nCurrent base: $BASE") }
+
+    get("/api/v2/resolve") {
+        val query = call.request.queryParameters
+        val source = query["source"]?.trim().orEmpty()
+        if (source.isBlank()) {
+            call.respondText(
+                text = "{\"error\":\"MISSING_PARAM\",\"param\":\"source\"}",
+                contentType = ContentType.Application.Json,
+                status = HttpStatusCode.BadRequest
+            )
+            return@get
+        }
+        val provider = v2WorkerProviders.firstOrNull { it.enabled && it.id == source }
+        if (provider == null) {
+            call.respondText(
+                text = "{\"error\":\"UNSUPPORTED_SOURCE\",\"param\":\"source\"}",
+                contentType = ContentType.Application.Json,
+                status = HttpStatusCode.BadRequest
+            )
+            return@get
+        }
+
+        val id = query["id"]?.trim()?.toIntOrNull()
+        if (id == null || id <= 0) {
+            call.respondText(
+                text = "{\"error\":\"MISSING_PARAM\",\"param\":\"id\"}",
+                contentType = ContentType.Application.Json,
+                status = HttpStatusCode.BadRequest
+            )
+            return@get
+        }
+
+        val type = query["type"]?.trim()?.lowercase().orEmpty()
+        if (type != "movie" && type != "tv") {
+            call.respondText(
+                text = "{\"error\":\"MISSING_PARAM\",\"param\":\"type\"}",
+                contentType = ContentType.Application.Json,
+                status = HttpStatusCode.BadRequest
+            )
+            return@get
+        }
+
+        val seasonRaw = query["season"]?.trim()
+        val season = if (seasonRaw.isNullOrEmpty()) null else seasonRaw.toIntOrNull()
+        if (!seasonRaw.isNullOrEmpty() && season == null) {
+            call.respondText(
+                text = "{\"error\":\"MISSING_PARAM\",\"param\":\"season\"}",
+                contentType = ContentType.Application.Json,
+                status = HttpStatusCode.BadRequest
+            )
+            return@get
+        }
+
+        val episodeRaw = query["episode"]?.trim()
+        val episode = if (episodeRaw.isNullOrEmpty()) null else episodeRaw.toIntOrNull()
+        if (!episodeRaw.isNullOrEmpty() && episode == null) {
+            call.respondText(
+                text = "{\"error\":\"MISSING_PARAM\",\"param\":\"episode\"}",
+                contentType = ContentType.Application.Json,
+                status = HttpStatusCode.BadRequest
+            )
+            return@get
+        }
+
+        val effectiveSeason = if (type == "tv") season else null
+        val effectiveEpisode = if (type == "tv") episode else null
+
+        val cacheKey = "v2|${provider.id}|$id|$type|s=$effectiveSeason|e=$effectiveEpisode"
+        val failureJson = v2Json.encodeToString(V2Response(qualities = emptyList()))
+        try {
+            val outcome = singleFlightResolveV2(
+                key = cacheKey,
+                statSource = provider.id,
+                failureJson = failureJson
+            ) {
+                val response = resolveV2TopCinema(
+                    id = id,
+                    type = type,
+                    season = effectiveSeason,
+                    episode = effectiveEpisode
+                )
+                if (response.qualities.isEmpty() &&
+                    response.playUrl.isNullOrBlank() &&
+                    response.embedUrl.isNullOrBlank()
+                ) {
+                    null
+                } else {
+                    v2Json.encodeToString(response)
+                }
+            }
+            val json = outcome.json
+            call.response.header("X-Cache", outcome.cacheStatus)
+            call.response.header("X-Cache-Age", outcome.cacheAgeSec.toString())
+            call.response.header("X-Upstream-Ms", outcome.upstreamMs.toString())
+            println("[RESOLVE-V2] source=${provider.id} bytes=${json.toByteArray(Charsets.UTF_8).size}")
+            call.respondText(json, ContentType.Application.Json)
+        } catch (e: Exception) {
+            val json = failureJson
+            call.response.header("X-Cache", "ERROR")
+            call.response.header("X-Cache-Age", "0")
+            call.response.header("X-Upstream-Ms", "0")
+            println("[RESOLVE-V2] source=${provider.id} bytes=${json.toByteArray(Charsets.UTF_8).size}")
+            call.respondText(json, ContentType.Application.Json)
+        }
+    }
 
     get("/api/home-verified") {
         ensureVerifiedHomeStarted()
