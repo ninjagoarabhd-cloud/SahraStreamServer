@@ -16,7 +16,13 @@ val watchCache = ConcurrentHashMap<String, Triple<String, Long, String>>()
 val negativeCache = ConcurrentHashMap<String, Long>()
 val inflight = ConcurrentHashMap<String, CompletableDeferred<ResolveOutcome>>()
 
+private val v2Cache = ConcurrentHashMap<String, Pair<String, Long>>()
+private val v2NegativeCache = ConcurrentHashMap<String, Long>()
+
+fun v2CacheSizes(): Pair<Int, Int> = v2Cache.size to v2NegativeCache.size
+
 private const val NEGATIVE_TTL_MS = 45_000L
+private const val V2_CACHE_TTL_MS = 300_000L
 private const val SWEEP_INTERVAL_MS = 5L * 60L * 1000L
 private const val MAX_WATCH_CACHE_SIZE = 2_000
 private const val MAX_NEGATIVE_CACHE_SIZE = 2_000
@@ -83,6 +89,26 @@ fun sweepExpiredCaches(): Int {
         }
     }
     removed += trimMapToLimit(negativeCache, MAX_NEGATIVE_CACHE_SIZE) { it }
+
+    val v2It = v2Cache.entries.iterator()
+    while (v2It.hasNext()) {
+        val entry = v2It.next()
+        if (now - entry.value.second >= V2_CACHE_TTL_MS) {
+            v2It.remove()
+            removed++
+        }
+    }
+    removed += trimMapToLimit(v2Cache, MAX_WATCH_CACHE_SIZE) { it.second }
+
+    val v2NegIt = v2NegativeCache.entries.iterator()
+    while (v2NegIt.hasNext()) {
+        val entry = v2NegIt.next()
+        if (now - entry.value >= NEGATIVE_TTL_MS) {
+            v2NegIt.remove()
+            removed++
+        }
+    }
+    removed += trimMapToLimit(v2NegativeCache, MAX_NEGATIVE_CACHE_SIZE) { it }
 
     val refIt = lastRefreshTs.entries.iterator()
     while (refIt.hasNext()) {
@@ -252,6 +278,87 @@ suspend fun singleFlightResolve(
             myDeferred.complete(outcome)
             return outcome
         }
+        myDeferred.completeExceptionally(e)
+        throw e
+    } finally {
+        inflight.remove(key, myDeferred)
+    }
+}
+
+suspend fun singleFlightResolveV2(
+    key: String,
+    statSource: String,
+    failureJson: String,
+    block: suspend () -> String?
+): ResolveOutcome {
+    ensureCacheSweeperStarted()
+    val now = System.currentTimeMillis()
+
+    v2Cache[key]?.let { (json, ts) ->
+        if (now - ts < V2_CACHE_TTL_MS) {
+            statsMap[statSource]?.hits?.incrementAndGet()
+            return ResolveOutcome(
+                json = json,
+                cacheStatus = "HIT",
+                cacheAgeSec = ((now - ts) / 1000L).coerceAtLeast(0L),
+                upstreamMs = 0L
+            )
+        }
+    }
+    v2NegativeCache[key]?.let { ts ->
+        if (now - ts < NEGATIVE_TTL_MS) {
+            statsMap[statSource]?.negative?.incrementAndGet()
+            return ResolveOutcome(
+                json = failureJson,
+                cacheStatus = "HIT",
+                cacheAgeSec = ((now - ts) / 1000L).coerceAtLeast(0L),
+                upstreamMs = 0L
+            )
+        }
+    }
+
+    val myDeferred = CompletableDeferred<ResolveOutcome>()
+    val existing = inflight.putIfAbsent(key, myDeferred)
+    if (existing != null) {
+        statsMap[statSource]?.inflightWaits?.incrementAndGet()
+        val waitStart = System.currentTimeMillis()
+        val awaited = withTimeoutOrNull(COALESCE_WAIT_TIMEOUT_MS) { existing.await() }
+        val waitMs = System.currentTimeMillis() - waitStart
+        if (awaited != null) {
+            return ResolveOutcome(
+                json = awaited.json,
+                cacheStatus = "COALESCED",
+                cacheAgeSec = awaited.cacheAgeSec,
+                upstreamMs = waitMs
+            )
+        }
+        return ResolveOutcome(failureJson, "TIMEOUT", 0L, waitMs)
+    }
+
+    statsMap[statSource]?.misses?.incrementAndGet()
+    val startMs = System.currentTimeMillis()
+    try {
+        val json = block()
+        val elapsedMs = System.currentTimeMillis() - startMs
+        if (!json.isNullOrBlank()) {
+            if (v2Cache.size >= MAX_WATCH_CACHE_SIZE) {
+                trimMapToLimit(v2Cache, MAX_WATCH_CACHE_SIZE - 1) { it.second }
+            }
+            v2Cache[key] = json to System.currentTimeMillis()
+            v2NegativeCache.remove(key)
+            val outcome = ResolveOutcome(json, "MISS", 0L, elapsedMs)
+            myDeferred.complete(outcome)
+            return outcome
+        } else {
+            if (v2NegativeCache.size >= MAX_NEGATIVE_CACHE_SIZE) {
+                trimMapToLimit(v2NegativeCache, MAX_NEGATIVE_CACHE_SIZE - 1) { it }
+            }
+            v2NegativeCache[key] = System.currentTimeMillis()
+            val outcome = ResolveOutcome(failureJson, "MISS", 0L, elapsedMs)
+            myDeferred.complete(outcome)
+            return outcome
+        }
+    } catch (e: Throwable) {
         myDeferred.completeExceptionally(e)
         throw e
     } finally {
